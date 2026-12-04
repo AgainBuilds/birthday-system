@@ -1,0 +1,167 @@
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  background: #f5f3ef;
+  color: #20251f;
+  font-family: Arial, Helvetica, sans-serif;
+}
+
+.container {
+  width: min(100% - 32px, 520px);
+  margin: 0 auto;
+  padding: 60px 0 32px;
+}
+
+.eyebrow {
+  color: #777d6d;
+  font-size: 11px;
+  font-weight: bold;
+  letter-spacing: 3px;
+}
+
+h1 {
+  margin: 14px 0;
+  font-family: Georgia, serif;
+  font-size: clamp(42px, 10vw, 60px);
+  font-weight: normal;
+  line-height: 1.05;
+}
+
+.intro,
+.muted {
+  color: #72766e;
+  line-height: 1.6;
+}
+
+.intro {
+  margin-bottom: 32px;
+}
+
+.card {
+  padding: 26px;
+  background: #fff;
+  border: 1px solid #e9e7e1;
+  border-radius: 14px;
+  box-shadow: 0 12px 35px rgba(0, 0, 0, 0.035);
+}
+
+.card h2 {
+  margin: 10px 0 8px;
+  font-family: Georgia, serif;
+  font-size: 25px;
+  font-weight: normal;
+}
+
+.step {
+  color: #77836f;
+  font-size: 10px;
+  font-weight: bold;
+  letter-spacing: 2px;
+}
+
+.card .muted {
+  margin: 0 0 22px;
+  font-size: 14px;
+}
+
+label {
+  display: block;
+  margin: 18px 0 8px;
+  font-size: 13px;
+  font-weight: bold;
+}
+
+input,
+textarea {
+  display: block;
+  width: 100%;
+  padding: 14px;
+  border: 1px solid #deded7;
+  border-radius: 8px;
+  background: #fff;
+  color: #20251f;
+  font: inherit;
+  outline: none;
+}
+
+input:focus,
+textarea:focus {
+  border-color: #64745b;
+}
+
+textarea {
+  min-height: 150px;
+  resize: vertical;
+}
+
+.hint {
+  margin: 7px 0 0;
+  color: #92948c;
+  font-size: 12px;
+}
+
+button {
+  width: 100%;
+  margin-top: 20px;
+  padding: 15px;
+  border: 0;
+  border-radius: 8px;
+  background: #344632;
+  color: #fff;
+  font-size: 14px;
+  font-weight: bold;
+  cursor: pointer;
+}
+
+button:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.text-button {
+  margin-top: 12px;
+  padding: 8px;
+  background: transparent;
+  color: #52634c;
+}
+
+.hidden {
+  display: none !important;
+}
+
+#status {
+  min-height: 22px;
+  margin: 18px 4px;
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+.success {
+  color: #28713b;
+}
+
+.error {
+  color: #b42318;
+}
+
+footer {
+  margin-top: 45px;
+  color: #92948c;
+  font-size: 12px;
+  text-align: center;
+}
+
+@media (max-width: 480px) {
+  .container {
+    padding-top: 40px;
+  }
+
+  .card {
+    padding: 21px;
+  }
+}
