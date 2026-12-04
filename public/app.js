@@ -1,30 +1,23 @@
 
 "use strict";
 
-const phoneSection = document.getElementById("phoneSection");
-const codeSection = document.getElementById("codeSection");
-const formSection = document.getElementById("formSection");
-
-const phoneForm = document.getElementById("phoneForm");
-const codeForm = document.getElementById("codeForm");
+const connectForm = document.getElementById("connectForm");
 const birthdayForm = document.getElementById("birthdayForm");
+const connectSection = document.getElementById("connectSection");
+const birthdaySection = document.getElementById("birthdaySection");
 
+const pairingArea = document.getElementById("pairingArea");
+const pairingCodeBox = document.getElementById("pairingCode");
+const accountCodeBox = document.getElementById("accountCode");
+const connectionStatus = document.getElementById("connectionStatus");
 const statusBox = document.getElementById("status");
 
-let phone = "";
-let verificationToken = "";
+let token = localStorage.getItem("birthday_account_token") || "";
+let polling = null;
 
 function showStatus(message, type = "") {
   statusBox.textContent = message;
   statusBox.className = type;
-}
-
-function showSection(section) {
-  [phoneSection, codeSection, formSection].forEach(item => {
-    item.classList.add("hidden");
-  });
-
-  section.classList.remove("hidden");
 }
 
 function setLoading(button, loading, loadingText, normalText) {
@@ -35,9 +28,7 @@ function setLoading(button, loading, loadingText, normalText) {
 async function post(endpoint, data) {
   const response = await fetch(endpoint, {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json"
-    },
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify(data)
   });
 
@@ -50,82 +41,92 @@ async function post(endpoint, data) {
   return result;
 }
 
-// Step 1: Request an OTP.
-phoneForm.addEventListener("submit", async event => {
+function showBirthdayForm(code) {
+  clearInterval(polling);
+  connectSection.classList.add("hidden");
+  birthdaySection.classList.remove("hidden");
+  showStatus(`WhatsApp connected. Your account code is ${code}.`, "success");
+}
+
+async function checkConnection() {
+  if (!token) return;
+
+  try {
+    const result = await post("/api/connect-status", { token });
+
+    if (result.connected) {
+      showBirthdayForm(result.accountCode);
+      return;
+    }
+
+    connectionStatus.textContent =
+      "Waiting for you to link your WhatsApp account...";
+  } catch (error) {
+    clearInterval(polling);
+    localStorage.removeItem("birthday_account_token");
+    token = "";
+    showStatus("Your connection session expired. Please connect again.", "error");
+  }
+}
+
+function startPolling() {
+  clearInterval(polling);
+  checkConnection();
+  polling = setInterval(checkConnection, 3000);
+}
+
+connectForm.addEventListener("submit", async event => {
   event.preventDefault();
 
-  const button = document.getElementById("sendCode");
+  const button = document.getElementById("connectButton");
+  const phone = document.getElementById("phone").value.trim();
 
-  phone = document.getElementById("phone").value.trim();
-
-  setLoading(button, true, "Sending code...", "Send verification code");
+  setLoading(button, true, "Preparing connection...", "Get linking code");
   showStatus("");
 
   try {
-    const result = await post("/api/request-code", { phone });
+    const result = await post("/api/connect", { phone });
 
-    showSection(codeSection);
-    showStatus(result.message, "success");
+    token = result.token;
+    localStorage.setItem("birthday_account_token", token);
 
-    document.getElementById("code").focus();
+    pairingArea.classList.remove("hidden");
+    accountCodeBox.textContent = `Your account code: ${result.accountCode}`;
+
+    if (result.pairingCode) {
+      pairingCodeBox.textContent = result.pairingCode;
+      connectionStatus.textContent =
+        "Enter this code in WhatsApp Linked Devices.";
+    } else if (result.alreadyLinked) {
+      pairingCodeBox.textContent = "CONNECTED";
+      connectionStatus.textContent = "Your WhatsApp is already connected.";
+    } else {
+      pairingCodeBox.textContent = "WAITING";
+      connectionStatus.textContent =
+        "Your saved WhatsApp session is reconnecting.";
+    }
+
+    showStatus("Connection request created.", "success");
+    startPolling();
   } catch (error) {
     showStatus(error.message, "error");
   } finally {
-    setLoading(button, false, "Sending code...", "Send verification code");
+    setLoading(button, false, "Preparing connection...", "Get linking code");
   }
 });
 
-// Step 2: Verify the OTP.
-codeForm.addEventListener("submit", async event => {
-  event.preventDefault();
-
-  const button = document.getElementById("verifyCode");
-  const code = document.getElementById("code").value.trim();
-
-  setLoading(button, true, "Verifying...", "Verify number");
-  showStatus("");
-
-  try {
-    const result = await post("/api/verify-code", {
-      phone,
-      code
-    });
-
-    verificationToken = result.token;
-
-    showSection(formSection);
-    showStatus("Number verified. Complete the form.", "success");
-  } catch (error) {
-    showStatus(error.message, "error");
-  } finally {
-    setLoading(button, false, "Verifying...", "Verify number");
-  }
-});
-
-// Allow a visitor to return to the number screen.
-document.getElementById("changeNumber").addEventListener("click", () => {
-  phone = "";
-  verificationToken = "";
-  document.getElementById("code").value = "";
-
-  showSection(phoneSection);
-  showStatus("");
-});
-
-// Step 3: Submit the form.
 birthdayForm.addEventListener("submit", async event => {
   event.preventDefault();
 
-  if (!verificationToken) {
-    showStatus("Please verify your WhatsApp number again.", "error");
-    showSection(phoneSection);
+  if (!token) {
+    showStatus("Connect your WhatsApp account first.", "error");
     return;
   }
 
-  const button = document.getElementById("submitForm");
+  const button = document.getElementById("submitButton");
 
   const data = {
-    token: verificationToken,
+    token,
     name: document.getElementById("name").value.trim(),
     birthday: document.getElementById("birthday").value,
     message: document.getElementById("message").value.trim()
@@ -137,17 +138,23 @@ birthdayForm.addEventListener("submit", async event => {
   try {
     const result = await post("/api/submit", data);
 
-    verificationToken = "";
     birthdayForm.reset();
-
-    birthdayForm.classList.add("hidden");
-    formSection.querySelector("h2").textContent = "Thank you!";
-    formSection.querySelector(".muted").textContent = result.message;
-
-    showStatus("Your response has been submitted.", "success");
+    showStatus(
+      `${result.message} Your account code is ${result.accountCode}.`,
+      "success"
+    );
   } catch (error) {
     showStatus(error.message, "error");
   } finally {
     setLoading(button, false, "Submitting...", "Submit appreciation");
   }
 });
+
+// Restore a connection when a visitor reloads the page.
+if (token) {
+  connectSection.classList.remove("hidden");
+  pairingArea.classList.remove("hidden");
+  pairingCodeBox.textContent = "RESTORING";
+  connectionStatus.textContent = "Checking your saved WhatsApp connection...";
+  startPolling();
+}
