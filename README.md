@@ -1,104 +1,138 @@
+
 # Birthday Appreciation System
 
-WhatsApp birthday messages powered by a Google Sheet.
+A public website for collecting birthday appreciation messages.
 
-## Current deployment layout
+Visitors verify their WhatsApp number before accessing the form. Submissions are saved to Google Sheets.
 
-- `bot.js`: dashboard + Baileys WhatsApp connection + protected `/send` endpoint.
-- `birthday_notifier.py`: reads the sheet, selects birthday messages, and calls the bot.
-- `.github/workflows/birthday-check.yml`: runs the notifier daily at **06:00 Nigeria time (WAT / UTC+1)** and supports manual runs.
+## Visitor journey
 
-The notifier's original always-running mode is preserved for local/server use. GitHub Actions uses `python birthday_notifier.py --once`, which checks once, retries failed sends, and exits with a success/failure code.
+1. Visitor enters their WhatsApp number.
+2. The connected WhatsApp sender sends a six-digit verification code.
+3. Visitor enters the code.
+4. The birthday form becomes available.
+5. The form is saved to Google Sheets.
 
-## 1. Connect WhatsApp and prepare the bot
+There is no public admin dashboard, admin login, or QR connection page.
 
-Install Node dependencies and start the dashboard:
+## Project files
+
+- `bot.js` — WhatsApp connection, OTP API, Google Sheets integration and notifier endpoint.
+- `public/index.html` — public website.
+- `public/app.js` — frontend functionality.
+- `public/styles.css` — website styling.
+- `birthday_notifier.py` — existing birthday notifier.
+- `requirements.txt` — existing Python dependencies.
+
+## Install and run
 
 ```bash
 npm install
 npm start
 ```
 
-Open the dashboard, click **Connect WhatsApp**, and scan the QR code using WhatsApp → Linked devices → Link a device.
+The server listens on the port supplied by the hosting provider.
 
-Set these environment variables on the machine hosting the bot:
+## WhatsApp pairing
 
-| Variable | Required | Purpose |
-|---|---|---|
-| `BOT_API_TOKEN` | Yes for production | Long random secret used to authorize notifier requests |
-| `DASHBOARD_PASSWORD` | Yes for production | Password protecting the dashboard, QR, status, and connect endpoints |
-| `DASHBOARD_USER` | Optional | Dashboard username; defaults to `admin` |
-| `AUTH_DIR` | Recommended | Absolute path for WhatsApp session files; use persistent storage if the host can restart/ redeploy |
-| `FORM_URL` | Optional | Your real Google Form URL |
-| `PORT` | Host-dependent | HTTP port; Render/Railway usually inject this |
-| `NODE_ENV` | Set to `production` on public hosting | Enforces that `BOT_API_TOKEN` must be configured |
+Set `WHATSAPP_PAIRING_NUMBER` to the sender's WhatsApp number in international format, without the plus sign.
 
-Generate a token locally with:
+Example:
 
-```bash
-python -c "import secrets; print(secrets.token_urlsafe(32))"
+```text
+2348012345678
 ```
 
-Use the exact same token as the bot's `BOT_API_TOKEN` and the GitHub Actions secret `BOT_API_TOKEN`. Set a separate strong `DASHBOARD_PASSWORD` on the bot host; open the dashboard URL and sign in with HTTP Basic Authentication when prompted. Do not commit either credential or the `auth_info` directory.
+When the server starts for the first time, it prints a pairing code in the hosting logs.
 
-The bot must be running and WhatsApp must show as connected when the scheduled workflow calls it. GitHub Actions does **not** keep the WhatsApp bot online; it only runs the daily notifier. A free scheduled runner cannot replace the persistent WhatsApp connection.
+On the sender's phone:
 
-## 2. Add GitHub Actions secrets
+1. Open WhatsApp.
+2. Go to Linked Devices.
+3. Select Link a Device.
+4. Select Link with phone number instead.
+5. Enter the pairing code displayed in the server logs.
 
-In the GitHub repository, open **Settings → Secrets and variables → Actions → New repository secret** and add:
+The account session is saved in `AUTH_DIR`. Use persistent storage on your hosting provider to preserve the connection after restarts and deployments.
 
-| Secret name | Value |
+Visitors do not connect the sender account. They only enter their own numbers to receive verification codes.
+
+## Render environment variables
+
+Configure:
+
+| Variable | Purpose |
 |---|---|
-| `GOOGLE_SERVICE_ACCOUNT_JSON` | Entire contents of your Google service-account JSON key file |
-| `BOT_URL` | Public bot endpoint, ending in `/send`, e.g. `https://your-bot-host.example/send` |
-| `BOT_API_TOKEN` | The same random token configured on the bot |
+| `WHATSAPP_PAIRING_NUMBER` | Sender's WhatsApp number |
+| `AUTH_DIR` | Persistent WhatsApp session directory |
+| `BOT_API_TOKEN` | Secret protecting the notifier endpoint |
+| `GOOGLE_SERVICE_ACCOUNT_JSON` | Google service-account JSON |
+| `GOOGLE_SHEET_ID` | Existing spreadsheet ID |
+| `GOOGLE_SHEET_RANGE` | Sheet tab and columns to append to |
+| `PORT` | Hosting provider's port |
 
-The spreadsheet ID is already the default in `birthday_notifier.py`. If you use a different sheet, change `SPREADSHEET_ID` in that file or add an environment override in the workflow.
+## Google Sheets
 
-Share the Google Sheet with the service account's `client_email` as a Viewer. The service account needs read access only.
+The form appends five columns:
 
-## 3. Enable and test the workflow
+| Column | Value |
+|---|---|
+| A | Submission timestamp |
+| B | Name |
+| C | Verified WhatsApp number |
+| D | Appreciation message |
+| E | Birthday |
 
-1. Push the repository, including `.github/workflows/birthday-check.yml`, to GitHub.
-2. Open the repository's **Actions** tab.
-3. Enable workflows if GitHub asks.
-4. Select **Daily birthday notifier** → **Run workflow**. Keep `dry_run` checked for a safe preview; uncheck it only when you intend to send real WhatsApp messages.
-5. Open the run to inspect each step's logs.
+Set `GOOGLE_SHEET_RANGE` to the correct tab in your existing spreadsheet, for example:
 
-A dry run reads the sheet and reports which celebrants would receive messages, but it does not send anything or mark anyone as sent.
-
-The automatic schedule is `0 5 * * *` UTC, which corresponds to 06:00 in Nigeria. GitHub scheduled events can start late during periods of high load, so this is a target time rather than a minute-exact guarantee.
-
-The workflow retries unsuccessful sends at five-minute intervals for up to twelve attempts (about one hour). Successfully sent celebrants are recorded immediately. A GitHub Actions cache carries the daily sent log into later runs so manual reruns do not normally resend successful messages. The log stores a SHA-256 hash of each phone number rather than the number itself. Cache retention is finite; the daily schedule refreshes it regularly.
-
-## 4. Run locally instead
-
-To keep the original continuous notifier behavior:
-
-```bash
-pip install -r requirements.txt
-python birthday_notifier.py
+```text
+Sheet1!A:E
 ```
 
-To perform one check and exit:
+Share the spreadsheet with the service account's `client_email` and give it Editor access.
 
-```bash
-python birthday_notifier.py --once
+## Existing birthday notifier
+
+The protected `POST /send` endpoint remains available for `birthday_notifier.py`.
+
+It expects:
+
+```json
+{
+  "name": "Example Name",
+  "phone": "2348012345678",
+  "messages": [
+    {
+      "text": "Happy birthday!",
+      "from": "A friend"
+    }
+  ]
+}
 ```
 
-For local runs, put your Google service-account JSON in `keys.json` (ignored by Git) or set `GOOGLE_KEYS_FILE`. Set `BOT_URL` and `BOT_API_TOKEN` to match the running bot.
+Send the request with:
 
-## Google Sheet columns
+```http
+Authorization: Bearer YOUR_BOT_API_TOKEN
+Content-Type: application/json
+```
 
-| A | B | C | D | E |
-|---|---|---|---|---|
-| timestamp | name | phone | message | birthday |
+The endpoint sends the private birthday message and attempts announcements in groups where the celebrant is a member.
 
-Phone values can be local Nigerian format (`080…`), without the leading zero (`801…`), or international format.
+## Security
 
-## Security reminders
+- Never commit `.env`, Google credentials, or `auth_info/`.
+- Do not share the WhatsApp session directory.
+- OTP codes expire after five minutes.
+- Visitors have five attempts to enter the correct code.
+- A number can request a new code after the resend cooldown.
+- Verification sessions expire after 30 minutes.
+- OTP and verification sessions are stored in memory and are cleared when the server restarts.
 
-- Never commit `keys.json`, `.env`, `auth_info/`, or bot tokens.
-- Use a private GitHub repository because workflow configuration and deployment logs belong to the project.
-- Keep the bot's `/send` endpoint protected with `BOT_API_TOKEN` and its dashboard protected with `DASHBOARD_PASSWORD`.
-- Do not share the WhatsApp session directory; it grants access to the linked account.
+## Health check
+
+```text
+GET /api/health
+```
+
+Returns whether the server is running and whether WhatsApp is connected.
