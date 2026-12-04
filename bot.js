@@ -1,615 +1,717 @@
-/**
- * Birthday Appreciation System
- * Web dashboard + WhatsApp bot
- *
- * Ladder:
- *  1. Open dashboard
- *  2. Click Connect → scan QR
- *  3. Click Get Form
- *  4. Keep the process running
- */
+
+"use strict";
+
+const http = require("http");
+const fs = require("fs");
+const path = require("path");
+const crypto = require("crypto");
+const pino = require("pino");
+
 const {
-    default: makeWASocket,
-    useMultiFileAuthState,
-    fetchLatestBaileysVersion,
-    DisconnectReason
-} = require('@whiskeysockets/baileys');
-const qrcodeTerminal = require('qrcode-terminal');
-const http = require('http');
-const fs = require('fs');
-const path = require('path');
-const pino = require('pino');
-const { URL } = require('url');
+  default: makeWASocket,
+  useMultiFileAuthState,
+  DisconnectReason
+} = require("@whiskeysockets/baileys");
 
-const PORT = Number(process.env.PORT) || 3000;
-const AUTH_DIR = path.resolve(process.env.AUTH_DIR || path.join(__dirname, 'auth_info'));
-const BOT_API_TOKEN = process.env.BOT_API_TOKEN || '';
-const DASHBOARD_USER = process.env.DASHBOARD_USER || 'admin';
-const DASHBOARD_PASSWORD = process.env.DASHBOARD_PASSWORD || '';
-const HOST = process.env.HOST || '0.0.0.0';
-const MAX_BODY_BYTES = 1024 * 1024;
-const RECONNECT_DELAY_MS = 8000;
-const GROUP_DELAY_MS = [3000, 8000];
+const PORT = Number(process.env.PORT || 3000);
+const HOST = "0.0.0.0";
+const AUTH_DIR = path.resolve(process.env.AUTH_DIR || "./auth_info");
+const PUBLIC_DIR = path.join(__dirname, "public");
 
-// ── CHANGE THIS to your real Google Form link ──────────────────────────────
-const FORM_URL = process.env.FORM_URL || 'https://docs.google.com/forms/d/e/1FAIpQLSd_YOUR_FORM_ID/viewform';
-// ───────────────────────────────────────────────────────────────────────────
+const PAIRING_NUMBER = process.env.WHATSAPP_PAIRING_NUMBER || "";
+const BOT_API_TOKEN = process.env.BOT_API_TOKEN || "";
+
+const SHEET_ID = process.env.GOOGLE_SHEET_ID ||
+  "1JGSX6gBL1iDjQQhDEj9HvtolHqqSwWDBHzoZuy1xtcM";
+
+const SHEET_RANGE = process.env.GOOGLE_SHEET_RANGE || "Sheet1!A:E";
+const MAX_BODY_SIZE = 100 * 1024;
+const OTP_LIFETIME = 5 * 60 * 1000;
+const VERIFIED_LIFETIME = 30 * 60 * 1000;
+const RESEND_WAIT = 60 * 1000;
 
 let sock = null;
-let connected = false;
-let currentQR = null;
-let lastError = null;
-let statusMessage = 'Step 1 of 3 — Click Connect WhatsApp';
+let whatsappConnected = false;
+let reconnectTimer = null;
+let reconnecting = false;
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const randomBetween = ([min, max]) => min + Math.random() * (max - min);
+const otpChallenges = new Map();
+const verifiedSessions = new Map();
+const phoneRequestHistory = new Map();
+const ipRequestHistory = new Map();
 
-// ------------------------------------------------------------ WhatsApp ----
-async function startBot(forceNew = false) {
-    if (forceNew) {
-        if (fs.existsSync(AUTH_DIR)) {
-            fs.rmSync(AUTH_DIR, { recursive: true, force: true });
-        }
-        connected = false;
-        currentQR = null;
-        statusMessage = 'Starting connection… scan the QR when it appears';
-    }
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+// --------------------------------------------------
+// General helpers
+// --------------------------------------------------
+
+function sendJson(res, status, payload) {
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff"
+  });
+  res.end(JSON.stringify(payload));
+}
+
+function normalizePhone(value) {
+  let digits = String(value || "").replace(/\D/g, "");
+
+  if (digits.startsWith("0")) {
+    digits = "234" + digits.slice(1);
+  } else if (digits.length === 10) {
+    digits = "234" + digits;
+  }
+
+  if (!/^234\d{10}$/.test(digits)) {
+    throw new Error("Enter a valid Nigerian WhatsApp number.");
+  }
+
+  return digits;
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let body = "";
+    let rejected = false;
+
+    req.on("data", chunk => {
+      if (rejected) return;
+
+      body += chunk.toString();
+
+      if (Buffer.byteLength(body) > MAX_BODY_SIZE) {
+        rejected = true;
+        reject(new Error("Request is too large."));
+        req.destroy();
+      }
+    });
+
+    req.on("end", () => {
+      if (rejected) return;
+
+      try {
+        resolve(JSON.parse(body || "{}"));
+      } catch {
+        reject(new Error("Invalid request data."));
+      }
+    });
+
+    req.on("error", reject);
+  });
+}
+
+function cleanExpiredSessions() {
+  const now = Date.now();
+
+  for (const [phone, challenge] of otpChallenges) {
+    if (now > challenge.expiresAt) otpChallenges.delete(phone);
+  }
+
+  for (const [token, session] of verifiedSessions) {
+    if (now > session.expiresAt) verifiedSessions.delete(token);
+  }
+}
+
+function checkRateLimit(map, key, limit, windowMs) {
+  const now = Date.now();
+  let record = map.get(key);
+
+  if (!record || now - record.startedAt > windowMs) {
+    record = { count: 0, startedAt: now };
+  }
+
+  record.count += 1;
+  map.set(key, record);
+
+  return record.count <= limit;
+}
+
+function getClientIp(req) {
+  // Render supplies this header for requests passing through its proxy.
+  return String(req.headers["x-forwarded-for"] || req.socket.remoteAddress || "")
+    .split(",")[0]
+    .trim()
+    .slice(0, 100);
+}
+
+function validDate(value) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(value || ""))) return false;
+
+  const date = new Date(`${value}T00:00:00.000Z`);
+  return !Number.isNaN(date.getTime()) &&
+    date.toISOString().slice(0, 10) === value;
+}
+
+// --------------------------------------------------
+// WhatsApp connection using pairing code
+// --------------------------------------------------
+
+async function connectWhatsApp() {
+  if (reconnecting) return;
+  reconnecting = true;
+
+  try {
+    fs.mkdirSync(AUTH_DIR, { recursive: true });
 
     const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
 
-    let version;
-    try {
-        ({ version } = await fetchLatestBaileysVersion());
-    } catch { /* offline fallback */ }
-
     sock = makeWASocket({
-        auth: state,
-        version,
-        printQRInTerminal: false,
-        markOnlineOnConnect: false,
-        syncFullHistory: false,
-        shouldSyncHistoryMessage: () => false,
-        getMessage: async () => undefined,
-        logger: pino({ level: 'silent' })
+      auth: state,
+      printQRInTerminal: false,
+      logger: pino({ level: "silent" }),
+      markOnlineOnConnect: false,
+      syncFullHistory: false,
+      shouldSyncHistoryMessage: () => false
     });
 
-    sock.ev.on('connection.update', ({ connection, qr, lastDisconnect }) => {
-        if (qr) {
-            currentQR = qr;
-            statusMessage = 'Step 2 of 3 — Scan this QR with WhatsApp → Linked devices';
-            console.log('📱 QR ready. Open the dashboard and scan.');
-            qrcodeTerminal.generate(qr, { small: true });
+    sock.ev.on("creds.update", saveCreds);
+
+    sock.ev.on("connection.update", update => {
+      const { connection, lastDisconnect } = update;
+
+      if (connection === "open") {
+        whatsappConnected = true;
+        console.log("WhatsApp sender connected successfully.");
+      }
+
+      if (connection === "close") {
+        whatsappConnected = false;
+
+        const statusCode = lastDisconnect?.error?.output?.statusCode;
+
+        if (statusCode === DisconnectReason.loggedOut) {
+          console.error(
+            "WhatsApp logged out. Remove the saved session and pair again."
+          );
+          return;
         }
 
-        if (connection === 'open') {
-            connected = true;
-            currentQR = null;
-            statusMessage = 'Step 3 of 3 — Connected! Now click Get Form';
-            lastError = null;
-            console.log('✅ WhatsApp connected.');
-        }
+        console.log("WhatsApp connection closed. Reconnecting...");
 
-        if (connection === 'close') {
-            connected = false;
-            currentQR = null;
-            const code = lastDisconnect?.error?.output?.statusCode;
-
-            if (code === DisconnectReason.loggedOut) {
-                statusMessage = 'Logged out. Click Connect to start again.';
-                lastError = 'Logged out';
-                console.error('🚪 Logged out. Reconnect from the dashboard.');
-            } else {
-                statusMessage = `Connection closed. Reconnecting…`;
-                console.log(`❌ Closed (code ${code ?? '?'}). Reconnecting in ${RECONNECT_DELAY_MS / 1000}s…`);
-                setTimeout(() => startBot().catch(onStartError), RECONNECT_DELAY_MS);
-            }
+        if (!reconnectTimer) {
+          reconnectTimer = setTimeout(() => {
+            reconnectTimer = null;
+            reconnecting = false;
+            connectWhatsApp().catch(console.error);
+          }, 8000);
         }
+      }
     });
 
-    sock.ev.on('creds.update', saveCreds);
-}
+    // Generate a pairing code only when this WhatsApp account
+    // has not already been linked.
+    if (!state.creds.registered) {
+      if (!PAIRING_NUMBER) {
+        console.error(
+          "Set WHATSAPP_PAIRING_NUMBER in Render to generate a pairing code."
+        );
+      } else {
+        setTimeout(async () => {
+          try {
+            if (state.creds.registered || !sock) return;
 
-function onStartError(err) {
-    lastError = err.message;
-    statusMessage = 'Failed to start: ' + err.message;
-    console.error('⚠️ Start error:', err.message);
-    setTimeout(() => startBot().catch(onStartError), RECONNECT_DELAY_MS);
-}
+            const code = await sock.requestPairingCode(
+              normalizePhone(PAIRING_NUMBER)
+            );
 
-// ------------------------------------------------------------ messages ----
-async function sendPrivateMessage(phone, name, messages) {
-    let body;
-    if (messages.length > 0) {
-        const wishList = messages.map((m) => `"${m.text}"\n- ${m.from}`).join('\n\n');
-        body =
-            `🎂 Happy Birthday ${name}! We the entirety of this great community wish you a happy birthday. ` +
-            `And of course, your friends didn't miss out.\n\nHere's what your friends say:\n\n${wishList}`;
+            console.log("");
+            console.log("==================================");
+            console.log("WHATSAPP PAIRING CODE:", code);
+            console.log("Open WhatsApp > Linked Devices");
+            console.log("Choose Link with phone number instead.");
+            console.log("Enter the pairing code above.");
+            console.log("==================================");
+            console.log("");
+          } catch (error) {
+            console.error("Could not generate WhatsApp pairing code:", error.message);
+          }
+        }, 3000);
+      }
     } else {
-        body =
-            `🎂 Happy Birthday ${name}! We the entirety of this great community wish you a happy birthday. ` +
-            `Wishing you an amazing day!`;
+      console.log("Saved WhatsApp session found. Reconnecting automatically...");
     }
-    await sock.sendMessage(`${phone}@s.whatsapp.net`, { text: body });
-    console.log(`✅ Private message sent to ${name}`);
+  } catch (error) {
+    console.error("WhatsApp startup error:", error.message);
+
+    if (!reconnectTimer) {
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        reconnecting = false;
+        connectWhatsApp().catch(console.error);
+      }, 10000);
+    }
+  } finally {
+    reconnecting = false;
+  }
 }
 
-async function sendGroupAnnouncement(phone, group) {
-    await sock.sendMessage(group.id, {
-        text: `🎂 Today is @${phone}'s birthday! Wish them a happy birthday... and don't forget your gifts! 😂🎁`,
-        mentions: [`${phone}@s.whatsapp.net`]
-    });
-    console.log(`✅ Group announcement sent in ${group.subject}`);
+async function sendWhatsAppMessage(phone, message) {
+  if (!sock || !whatsappConnected) {
+    throw new Error("The WhatsApp sender is not connected yet.");
+  }
+
+  await sock.sendMessage(`${phone}@s.whatsapp.net`, {
+    text: message
+  });
 }
+
+// --------------------------------------------------
+// Existing birthday notifier functionality
+// --------------------------------------------------
 
 function participantMatches(participant, phone) {
-    const candidates = [participant.id, participant.jid, participant.phoneNumber, participant.lid, participant.lidJid];
-    return candidates.some((value) => {
-        if (typeof value !== 'string' || value.includes('@lid')) return false;
-        const digits = value.split('@')[0].split(':')[0].replace(/\D/g, '');
-        return digits === phone;
-    });
+  const values = [
+    participant.id,
+    participant.jid,
+    participant.phoneNumber
+  ];
+
+  return values.some(value => {
+    if (typeof value !== "string" || value.includes("@lid")) return false;
+
+    const digits = value
+      .split("@")[0]
+      .split(":")[0]
+      .replace(/\D/g, "");
+
+    return digits === phone;
+  });
 }
 
-async function getMatchingGroups(phone) {
-    const allGroups = await sock.groupFetchAllParticipating();
-    const groups = Object.values(allGroups);
-    const matching = groups.filter((g) => (g.participants || []).some((p) => participantMatches(p, phone)));
+async function announceInBirthdayGroups(phone, name) {
+  if (!sock || !whatsappConnected) return;
 
-    if (matching.length === 0 && groups.length > 0) {
-        const onlyLids = groups.every((g) =>
-            (g.participants || []).every((p) => !p.phoneNumber && String(p.id).includes('@lid'))
-        );
-        if (onlyLids) {
-            console.warn('⚠️ Groups only expose LID ids. Consider upgrading Baileys.');
-        }
-    }
-    return matching;
-}
+  const groups = await sock.groupFetchAllParticipating();
 
-let queue = Promise.resolve();
-function enqueue(task) {
-    const run = queue.then(task, task);
-    queue = run.catch(() => {});
-    return run;
-}
+  for (const group of Object.values(groups)) {
+    const isMember = (group.participants || []).some(participant =>
+      participantMatches(participant, phone)
+    );
 
-async function handleBirthday({ name, phone, messages }) {
-    await sendPrivateMessage(phone, name, messages);
+    if (!isMember) continue;
 
-    let groupsSent = 0;
-    let groupsFailed = 0;
+    await sleep(3000);
+
     try {
-        const groups = await getMatchingGroups(phone);
-        console.log(`Found ${groups.length} matching group(s) for ${name}`);
-        for (const group of groups) {
-            await sleep(randomBetween(GROUP_DELAY_MS));
-            try {
-                await sendGroupAnnouncement(phone, group);
-                groupsSent++;
-            } catch (err) {
-                groupsFailed++;
-                console.warn(`⚠️ Group failed in ${group.subject}: ${err.message}`);
-            }
-        }
-    } catch (err) {
-        console.warn(`⚠️ Could not fetch groups: ${err.message}`);
+      await sock.sendMessage(group.id, {
+        text:
+          `🎂 Today is @${phone}'s birthday! ` +
+          `Wish ${name} a happy birthday... and don't forget your gifts! 😂🎁`,
+        mentions: [`${phone}@s.whatsapp.net`]
+      });
+
+      console.log(`Birthday announcement sent to ${group.subject}`);
+    } catch (error) {
+      console.error(
+        `Group announcement failed in ${group.subject}:`,
+        error.message
+      );
     }
-    return { groupsSent, groupsFailed };
+  }
 }
 
-function validate(data) {
-    if (!data || typeof data !== 'object') return 'Body must be a JSON object';
-    if (typeof data.name !== 'string' || !data.name.trim() || data.name.length > 100) return 'Invalid name';
-    if (typeof data.phone !== 'string' || !/^\d{10,15}$/.test(data.phone)) return 'Invalid phone';
-    if (!Array.isArray(data.messages) || data.messages.length > 20) return 'messages must be an array of up to 20 items';
-    for (const m of data.messages) {
-        if (!m || typeof m.text !== 'string' || typeof m.from !== 'string') return 'Each message needs string "text" and "from"';
-    }
-    return null;
+async function handleNotifierSend(data) {
+  const name = String(data.name || "").trim();
+  const phone = normalizePhone(data.phone);
+  const messages = Array.isArray(data.messages) ? data.messages : [];
+
+  if (!name || name.length > 100) {
+    throw new Error("A valid name is required.");
+  }
+
+  if (messages.length > 20) {
+    throw new Error("A maximum of 20 birthday messages is allowed.");
+  }
+
+  const wishes = messages.map(item => {
+    const text = String(item.text || "").trim().slice(0, 2000);
+    const from = String(item.from || "").trim().slice(0, 100);
+    return `"${text}"\n- ${from}`;
+  }).join("\n\n");
+
+  const message = wishes
+    ? `🎂 Happy Birthday ${name}!\n\nHere's what your friends say:\n\n${wishes}`
+    : `🎂 Happy Birthday ${name}! Wishing you an amazing day!`;
+
+  await sendWhatsAppMessage(phone, message);
+
+  try {
+    await announceInBirthdayGroups(phone, name);
+  } catch (error) {
+    console.error("Could not complete group announcements:", error.message);
+  }
+
+  return { ok: true };
 }
 
-function reply(res, status, payload) {
-    res.writeHead(status, {
-        'Content-Type': 'application/json',
-        'Access-Control-Allow-Origin': '*'
+// --------------------------------------------------
+// Google Sheets integration
+// --------------------------------------------------
+
+function base64url(value) {
+  return Buffer.from(value)
+    .toString("base64")
+    .replace(/=/g, "")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_");
+}
+
+async function getGoogleAccessToken() {
+  const raw = process.env.GOOGLE_SERVICE_ACCOUNT_JSON;
+
+  if (!raw) {
+    throw new Error("Google Sheets credentials are not configured.");
+  }
+
+  const credentials = JSON.parse(raw);
+  const now = Math.floor(Date.now() / 1000);
+
+  const header = base64url(JSON.stringify({
+    alg: "RS256",
+    typ: "JWT"
+  }));
+
+  const claim = base64url(JSON.stringify({
+    iss: credentials.client_email,
+    scope: "https://www.googleapis.com/auth/spreadsheets",
+    aud: "https://oauth2.googleapis.com/token",
+    iat: now,
+    exp: now + 3600
+  }));
+
+  const unsigned = `${header}.${claim}`;
+  const signer = crypto.createSign("RSA-SHA256");
+  signer.update(unsigned);
+
+  const signature = signer.sign(credentials.private_key, "base64")
+    .replace(/=/g, "")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_");
+
+  const assertion = `${unsigned}.${signature}`;
+
+  const response = await fetch("https://oauth2.googleapis.com/token", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded"
+    },
+    body: new URLSearchParams({
+      grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
+      assertion
+    })
+  });
+
+  const result = await response.json();
+
+  if (!response.ok || !result.access_token) {
+    throw new Error(
+      result.error_description || "Google authentication failed."
+    );
+  }
+
+  return result.access_token;
+}
+
+async function saveSubmission(values) {
+  const accessToken = await getGoogleAccessToken();
+
+  const endpoint =
+    `https://sheets.googleapis.com/v4/spreadsheets/${SHEET_ID}/values/` +
+    `${encodeURIComponent(SHEET_RANGE)}:append` +
+    "?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS";
+
+  const response = await fetch(endpoint, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify({
+      majorDimension: "ROWS",
+      values: [values]
+    })
+  });
+
+  const result = await response.json();
+
+  if (!response.ok) {
+    throw new Error(
+      result.error?.message || "Could not save the form to Google Sheets."
+    );
+  }
+
+  return result;
+}
+
+// --------------------------------------------------
+// API routes
+// --------------------------------------------------
+
+async function handleApi(req, res, url) {
+  if (req.method === "GET" && url.pathname === "/api/health") {
+    return sendJson(res, 200, {
+      ok: true,
+      whatsappConnected
     });
-    res.end(JSON.stringify(payload));
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/request-code") {
+    cleanExpiredSessions();
+
+    const ip = getClientIp(req);
+
+    if (!checkRateLimit(ipRequestHistory, ip, 10, 60 * 60 * 1000)) {
+      return sendJson(res, 429, {
+        error: "Too many requests. Please try again later."
+      });
+    }
+
+    try {
+      const body = await readBody(req);
+      const phone = normalizePhone(body.phone);
+      const existing = otpChallenges.get(phone);
+
+      if (existing && Date.now() - existing.sentAt < RESEND_WAIT) {
+        return sendJson(res, 429, {
+          error: "Please wait one minute before requesting another code."
+        });
+      }
+
+      if (!checkRateLimit(phoneRequestHistory, phone, 5, 60 * 60 * 1000)) {
+        return sendJson(res, 429, {
+          error: "Too many codes requested for this number. Try again later."
+        });
+      }
+
+      if (!whatsappConnected) {
+        return sendJson(res, 503, {
+          error: "The WhatsApp sender is temporarily unavailable. Please try again shortly."
+        });
+      }
+
+      const code = String(crypto.randomInt(100000, 1000000));
+
+      await sendWhatsAppMessage(
+        phone,
+        `Your birthday appreciation verification code is ${code}. ` +
+        `It expires in 5 minutes. Do not share this code with anyone.`
+      );
+
+      otpChallenges.set(phone, {
+        code,
+        sentAt: Date.now(),
+        expiresAt: Date.now() + OTP_LIFETIME,
+        attempts: 0
+      });
+
+      return sendJson(res, 200, {
+        ok: true,
+        message: "Verification code sent to your WhatsApp."
+      });
+    } catch (error) {
+      return sendJson(res, 400, { error: error.message });
+    }
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/verify-code") {
+    cleanExpiredSessions();
+
+    try {
+      const body = await readBody(req);
+      const phone = normalizePhone(body.phone);
+      const code = String(body.code || "").trim();
+      const challenge = otpChallenges.get(phone);
+
+      if (!challenge) {
+        return sendJson(res, 400, {
+          error: "No active code found. Request a new code."
+        });
+      }
+
+      if (Date.now() > challenge.expiresAt) {
+        otpChallenges.delete(phone);
+        return sendJson(res, 400, {
+          error: "Your code has expired. Request another one."
+        });
+      }
+
+      challenge.attempts += 1;
+
+      if (challenge.attempts > 5) {
+        otpChallenges.delete(phone);
+        return sendJson(res, 429, {
+          error: "Too many incorrect attempts. Request a new code."
+        });
+      }
+
+      if (!/^\d{6}$/.test(code) || code !== challenge.code) {
+        return sendJson(res, 400, {
+          error: "Incorrect verification code."
+        });
+      }
+
+      otpChallenges.delete(phone);
+
+      const token = crypto.randomBytes(32).toString("hex");
+
+      verifiedSessions.set(token, {
+        phone,
+        expiresAt: Date.now() + VERIFIED_LIFETIME
+      });
+
+      return sendJson(res, 200, {
+        ok: true,
+        token,
+        message: "Your number has been verified."
+      });
+    } catch (error) {
+      return sendJson(res, 400, { error: error.message });
+    }
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/submit") {
+    cleanExpiredSessions();
+
+    try {
+      const body = await readBody(req);
+      const token = String(body.token || "");
+      const session = verifiedSessions.get(token);
+
+      if (!session || Date.now() > session.expiresAt) {
+        verifiedSessions.delete(token);
+        return sendJson(res, 401, {
+          error: "Your verification has expired. Please verify your number again."
+        });
+      }
+
+      const name = String(body.name || "").trim();
+      const birthday = String(body.birthday || "").trim();
+      const message = String(body.message || "").trim();
+
+      if (!name || name.length > 100) {
+        return sendJson(res, 400, {
+          error: "Please enter a valid name."
+        });
+      }
+
+      if (!validDate(birthday)) {
+        return sendJson(res, 400, {
+          error: "Please enter a valid birthday."
+        });
+      }
+
+      if (!message || message.length > 3000) {
+        return sendJson(res, 400, {
+          error: "Please enter your appreciation message (maximum 3000 characters)."
+        });
+      }
+
+      await saveSubmission([
+        new Date().toISOString(),
+        name,
+        session.phone,
+        message,
+        birthday
+      ]);
+
+      verifiedSessions.delete(token);
+
+      return sendJson(res, 200, {
+        ok: true,
+        message: "Your response has been submitted successfully."
+      });
+    } catch (error) {
+      console.error("Form submission failed:", error.message);
+      return sendJson(res, 500, {
+        error: "We could not save your response. Please try again."
+      });
+    }
+  }
+
+  // Preserve the existing birthday notifier endpoint.
+  if (req.method === "POST" && url.pathname === "/send") {
+    if (!BOT_API_TOKEN ||
+        req.headers.authorization !== `Bearer ${BOT_API_TOKEN}`) {
+      return sendJson(res, 401, { error: "Unauthorized." });
+    }
+
+    try {
+      const body = await readBody(req);
+      const result = await handleNotifierSend(body);
+      return sendJson(res, 200, result);
+    } catch (error) {
+      console.error("Notifier send failed:", error.message);
+      return sendJson(res, 500, { error: error.message });
+    }
+  }
+
+  return sendJson(res, 404, { error: "Not found." });
 }
 
-// ---------------------------------------------------------- Ladder UI ----
-const DASHBOARD_HTML = `<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Birthday System</title>
-  <script src="https://cdn.jsdelivr.net/npm/qrcode@1.5.4/build/qrcode.min.js"></script>
-  <style>
-    :root {
-      --bg: #0b1220;
-      --card: #111827;
-      --line: #1f2937;
-      --green: #22c55e;
-      --green-dim: #16a34a;
-      --blue: #3b82f6;
-      --text: #f8fafc;
-      --muted: #94a3b8;
-      --warn: #f59e0b;
-      --danger: #ef4444;
-    }
-    * { box-sizing: border-box; margin: 0; padding: 0; }
-    body {
-      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
-      background: var(--bg);
-      color: var(--text);
-      min-height: 100vh;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      padding: 2.5rem 1rem 3rem;
-    }
-    h1 {
-      font-size: 1.6rem;
-      font-weight: 700;
-      letter-spacing: -0.02em;
-      margin-bottom: 0.35rem;
-    }
-    .tag {
-      color: var(--muted);
-      font-size: 0.9rem;
-      margin-bottom: 2.2rem;
-    }
-    .ladder {
-      width: 100%;
-      max-width: 440px;
-      display: flex;
-      flex-direction: column;
-      gap: 0;
-    }
-    .step {
-      background: var(--card);
-      border: 1px solid var(--line);
-      border-radius: 12px;
-      padding: 1.25rem 1.4rem;
-      position: relative;
-      transition: border-color 0.2s;
-    }
-    .step + .step { margin-top: 12px; }
-    .step.active { border-color: var(--green); }
-    .step.done { border-color: #166534; opacity: 0.85; }
-    .step-header {
-      display: flex;
-      align-items: center;
-      gap: 0.75rem;
-      margin-bottom: 0.6rem;
-    }
-    .badge {
-      width: 28px;
-      height: 28px;
-      border-radius: 50%;
-      background: #1e293b;
-      color: var(--muted);
-      font-size: 0.85rem;
-      font-weight: 700;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      flex-shrink: 0;
-    }
-    .step.active .badge { background: var(--green); color: #052e16; }
-    .step.done .badge { background: #166534; color: #bbf7d0; }
-    .step-title { font-weight: 600; font-size: 1rem; }
-    .step-body { color: var(--muted); font-size: 0.88rem; line-height: 1.45; }
-    .status-box {
-      margin-top: 0.9rem;
-      padding: 0.7rem 0.9rem;
-      background: #0b1220;
-      border-radius: 8px;
-      font-size: 0.9rem;
-      min-height: 2.6rem;
-      display: flex;
-      align-items: center;
-    }
-    .status-box.ok { color: var(--green); }
-    .status-box.warn { color: var(--warn); }
-    .status-box.err { color: var(--danger); }
-    #qr-wrap {
-      display: none;
-      margin: 1rem auto 0;
-      padding: 12px;
-      background: #fff;
-      border-radius: 10px;
-      width: fit-content;
-    }
-    .actions {
-      margin-top: 1rem;
-      display: flex;
-      flex-wrap: wrap;
-      gap: 0.5rem;
-    }
-    .btn {
-      border: none;
-      border-radius: 8px;
-      padding: 0.7rem 1.25rem;
-      font-size: 0.95rem;
-      font-weight: 600;
-      cursor: pointer;
-      transition: transform 0.12s, background 0.15s;
-    }
-    .btn:active { transform: scale(0.97); }
-    .btn-primary { background: var(--green); color: #052e16; }
-    .btn-primary:hover { background: var(--green-dim); }
-    .btn-primary:disabled { background: #334155; color: #64748b; cursor: not-allowed; }
-    .btn-secondary { background: var(--blue); color: #fff; }
-    .btn-secondary:hover { background: #2563eb; }
-    .btn-secondary:disabled { background: #334155; color: #64748b; cursor: not-allowed; }
-    .foot {
-      margin-top: 2.5rem;
-      color: var(--muted);
-      font-size: 0.8rem;
-      text-align: center;
-      max-width: 360px;
-      line-height: 1.5;
-    }
-  </style>
-</head>
-<body>
-  <h1>Birthday System</h1>
-  <p class="tag">One ladder. Three steps. Done.</p>
+// --------------------------------------------------
+// Public website files
+// --------------------------------------------------
 
-  <div class="ladder">
-    <!-- Step 1 -->
-    <div class="step" id="step1">
-      <div class="step-header">
-        <div class="badge">1</div>
-        <div class="step-title">Connect WhatsApp</div>
-      </div>
-      <div class="step-body">
-        Link the number that will send the birthday messages.
-      </div>
-      <div class="actions">
-        <button id="btn-connect" class="btn btn-primary" onclick="connect()">Connect WhatsApp</button>
-      </div>
-    </div>
+function servePublicFile(req, res, url) {
+  const pathname = url.pathname === "/" ? "/index.html" : url.pathname;
 
-    <!-- Step 2 -->
-    <div class="step" id="step2">
-      <div class="step-header">
-        <div class="badge">2</div>
-        <div class="step-title">Scan the QR code</div>
-      </div>
-      <div class="step-body">
-        Open WhatsApp → Linked devices → Link a device → point the camera at the code.
-      </div>
-      <div id="status" class="status-box">Waiting for connection…</div>
-      <div id="qr-wrap"><canvas id="qrcode"></canvas></div>
-    </div>
+  const allowed = new Set([
+    "/index.html",
+    "/app.js",
+    "/styles.css"
+  ]);
 
-    <!-- Step 3 -->
-    <div class="step" id="step3">
-      <div class="step-header">
-        <div class="badge">3</div>
-        <div class="step-title">Get Form</div>
-      </div>
-      <div class="step-body">
-        After WhatsApp is connected, open the form so people can submit birthdays &amp; messages.
-      </div>
-      <div class="actions">
-        <button id="btn-form" class="btn btn-secondary" onclick="getForm()" disabled>Get Form</button>
-      </div>
-    </div>
-  </div>
+  if (!allowed.has(pathname)) {
+    return sendJson(res, 404, { error: "Not found." });
+  }
 
-  <p class="foot">
-    Keep this process running after you connect.<br>
-    The daily notifier talks to it automatically.
-  </p>
+  const filePath = path.join(PUBLIC_DIR, pathname.slice(1));
 
-  <script>
-    const statusEl   = document.getElementById('status');
-    const qrWrap     = document.getElementById('qr-wrap');
-    const canvas     = document.getElementById('qrcode');
-    const btnConnect = document.getElementById('btn-connect');
-    const btnForm    = document.getElementById('btn-form');
-    const step1      = document.getElementById('step1');
-    const step2      = document.getElementById('step2');
-    const step3      = document.getElementById('step3');
+  const contentTypes = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8"
+  };
 
-    let lastQR = null;
-
-    function setStatus(text, type = '') {
-      statusEl.textContent = text;
-      statusEl.className = 'status-box ' + type;
+  fs.readFile(filePath, (error, content) => {
+    if (error) {
+      res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+      return res.end("Website files are missing.");
     }
 
-    function setLadder(connected, hasQR) {
-      step1.classList.remove('active', 'done');
-      step2.classList.remove('active', 'done');
-      step3.classList.remove('active', 'done');
+    res.writeHead(200, {
+      "Content-Type": contentTypes[path.extname(filePath)],
+      "X-Content-Type-Options": "nosniff"
+    });
 
-      if (connected) {
-        step1.classList.add('done');
-        step2.classList.add('done');
-        step3.classList.add('active');
-        btnForm.disabled = false;
-        btnConnect.textContent = 'Reconnect';
-      } else if (hasQR) {
-        step1.classList.add('done');
-        step2.classList.add('active');
-        btnForm.disabled = true;
-        btnConnect.textContent = 'Refresh QR';
-      } else {
-        step1.classList.add('active');
-        btnForm.disabled = true;
-        btnConnect.textContent = 'Connect WhatsApp';
-      }
-    }
+    res.end(content);
+  });
+}
 
-    async function poll() {
-      try {
-        const res  = await fetch('/api/status');
-        const data = await res.json();
+// --------------------------------------------------
+// Server
+// --------------------------------------------------
 
-        if (data.connected) {
-          setStatus(data.statusMessage || 'Connected', 'ok');
-          qrWrap.style.display = 'none';
-          lastQR = null;
-          setLadder(true, false);
-        } else {
-          if (data.qr) {
-            setStatus(data.statusMessage || 'Scan the QR code', 'warn');
-            if (data.qr !== lastQR) {
-              lastQR = data.qr;
-              qrWrap.style.display = 'block';
-              QRCode.toCanvas(canvas, data.qr, {
-                width: 240,
-                margin: 2,
-                color: { dark: '#000', light: '#fff' }
-              });
-            }
-            setLadder(false, true);
-          } else {
-            setStatus(data.statusMessage || 'Waiting…', '');
-            qrWrap.style.display = 'none';
-            lastQR = null;
-            setLadder(false, false);
-          }
-        }
-      } catch (e) {
-        setStatus('Server not reachable. Is the bot running?', 'err');
-      }
-    }
-
-    async function connect() {
-      btnConnect.disabled = true;
-      setStatus('Starting…', 'warn');
-      try {
-        await fetch('/api/connect', { method: 'POST' });
-      } catch (e) {
-        setStatus('Could not start connection', 'err');
-      }
-      btnConnect.disabled = false;
-      poll();
-    }
-
-    function getForm() {
-      const url = '${FORM_URL}'.includes('YOUR_FORM_ID')
-        ? 'https://docs.google.com/forms/u/0/create'
-        : '${FORM_URL}';
-      window.open(url, '_blank');
-    }
-
-    poll();
-    setInterval(poll, 2000);
-  </script>
-</body>
-</html>`;
-
-// ---------------------------------------------------------- HTTP server ----
 const server = http.createServer(async (req, res) => {
-    const url = new URL(req.url || '/', `http://${req.headers.host}`);
+  const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
 
-    // Protect the public dashboard and its QR/status/connect endpoints.
-    // The machine-to-machine /send endpoint uses its separate Bearer token.
-    if (process.env.NODE_ENV === 'production' && !(req.method === 'POST' && url.pathname === '/send')) {
-        if (!DASHBOARD_PASSWORD) {
-            return reply(res, 503, { status: 'error', message: 'DASHBOARD_PASSWORD is not configured' });
-        }
-        const expected = `Basic ${Buffer.from(`${DASHBOARD_USER}:${DASHBOARD_PASSWORD}`).toString('base64')}`;
-        if (req.headers.authorization !== expected) {
-            res.writeHead(401, {
-                'Content-Type': 'text/plain; charset=utf-8',
-                'WWW-Authenticate': 'Basic realm="Birthday System Dashboard", charset="UTF-8"'
-            });
-            return res.end('Authentication required');
-        }
-    }
+  if (url.pathname.startsWith("/api/") ||
+      url.pathname === "/send") {
+    return handleApi(req, res, url);
+  }
 
-    if (req.method === 'OPTIONS') {
-        res.writeHead(204, {
-            'Access-Control-Allow-Origin': '*',
-            'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-            'Access-Control-Allow-Headers': 'Content-Type'
-        });
-        return res.end();
-    }
+  if (req.method === "GET") {
+    return servePublicFile(req, res, url);
+  }
 
-    if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html')) {
-        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-        return res.end(DASHBOARD_HTML);
-    }
-
-    if (req.method === 'GET' && url.pathname === '/api/status') {
-        return reply(res, 200, {
-            connected,
-            qr: currentQR,
-            statusMessage,
-            error: lastError
-        });
-    }
-
-    if (req.method === 'POST' && url.pathname === '/api/connect') {
-        try {
-            if (!connected) {
-                await startBot(true);
-            }
-            return reply(res, 200, { status: 'ok' });
-        } catch (err) {
-            return reply(res, 500, { status: 'error', message: err.message });
-        }
-    }
-
-    if (req.method === 'POST' && url.pathname === '/send') {
-        if (process.env.NODE_ENV === 'production' && !BOT_API_TOKEN) {
-            return reply(res, 503, { status: 'error', message: 'BOT_API_TOKEN is not configured' });
-        }
-        if (BOT_API_TOKEN && req.headers.authorization !== `Bearer ${BOT_API_TOKEN}`) {
-            return reply(res, 401, { status: 'error', message: 'Unauthorized' });
-        }
-        let body = '';
-        let tooBig = false;
-        req.on('data', (chunk) => {
-            body += chunk;
-            if (body.length > MAX_BODY_BYTES) {
-                tooBig = true;
-                req.destroy();
-            }
-        });
-        req.on('end', async () => {
-            if (tooBig) return;
-            let data;
-            try { data = JSON.parse(body); }
-            catch { return reply(res, 400, { status: 'error', message: 'Invalid JSON' }); }
-
-            const problem = validate(data);
-            if (problem) return reply(res, 400, { status: 'error', message: problem });
-            if (!connected) return reply(res, 503, { status: 'error', message: 'WhatsApp not connected yet' });
-
-            console.log(`\n📨 Birthday request for: ${data.name}`);
-            try {
-                const result = await enqueue(() => handleBirthday(data));
-                reply(res, 200, { status: 'success', ...result });
-            } catch (err) {
-                console.error('❌ Send failed:', err.message);
-                reply(res, 500, { status: 'error', message: err.message });
-            }
-        });
-        return;
-    }
-
-    reply(res, 404, { status: 'error', message: 'Not found' });
+  return sendJson(res, 404, { error: "Not found." });
 });
 
 server.listen(PORT, HOST, () => {
-    console.log('');
-    console.log('  Birthday System');
-    console.log('  ─────────────────────────────────');
-    console.log(`  Dashboard →  http://localhost:${PORT}`);
-    console.log('  1. Open the link');
-    console.log('  2. Click Connect → scan QR');
-    console.log('  3. Click Get Form');
-    console.log('');
+  console.log(`Birthday Appreciation website running on port ${PORT}`);
+  connectWhatsApp().catch(error => {
+    console.error("WhatsApp connection failed:", error.message);
+  });
 });
-
-process.on('unhandledRejection', (err) => console.error('Unhandled rejection:', err));
-startBot().catch(onStartError);
