@@ -1,0 +1,119 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#f5f3ef">
+  <title>Birthday Appreciation</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <main class="container">
+    <header class="header">
+      <p class="eyebrow">A LITTLE APPRECIATION</p>
+      <h1>Let's celebrate<br>together.</h1>
+      <p class="intro">
+        Share your birthday details and a message with the community.
+        First, let's verify your WhatsApp number.
+      </p>
+    </header>
+
+    <section class="card" id="phoneSection">
+      <div class="step">STEP 1 OF 3</div>
+      <h2>Verify your number</h2>
+      <p class="muted">
+        We'll send a six-digit verification code to your WhatsApp.
+      </p>
+
+      <form id="phoneForm">
+        <label for="phone">WhatsApp number</label>
+        <input
+          id="phone"
+          type="tel"
+          inputmode="tel"
+          autocomplete="tel"
+          placeholder="08012345678"
+          required
+        >
+        <p class="hint">Nigerian numbers are accepted.</p>
+        <button type="submit" id="sendCode">
+          Send verification code
+        </button>
+      </form>
+    </section>
+
+    <section class="card hidden" id="codeSection">
+      <div class="step">STEP 2 OF 3</div>
+      <h2>Check your WhatsApp</h2>
+      <p class="muted">
+        Enter the six-digit code sent to your number.
+      </p>
+
+      <form id="codeForm">
+        <label for="code">Verification code</label>
+        <input
+          id="code"
+          type="text"
+          inputmode="numeric"
+          autocomplete="one-time-code"
+          maxlength="6"
+          pattern="[0-9]{6}"
+          placeholder="000000"
+          required
+        >
+        <button type="submit" id="verifyCode">
+          Verify number
+        </button>
+      </form>
+
+      <button class="text-button" id="changeNumber" type="button">
+        Use another number
+      </button>
+    </section>
+
+    <section class="card hidden" id="formSection">
+      <div class="step">STEP 3 OF 3</div>
+      <h2>Your birthday details</h2>
+      <p class="muted">
+        Your number is verified. Complete the form below.
+      </p>
+
+      <form id="birthdayForm">
+        <label for="name">Your name</label>
+        <input
+          id="name"
+          type="text"
+          maxlength="100"
+          autocomplete="name"
+          placeholder="Your full name"
+          required
+        >
+
+        <label for="birthday">Your birthday</label>
+        <input id="birthday" type="date" required>
+
+        <label for="message">Your appreciation message</label>
+        <textarea
+          id="message"
+          maxlength="3000"
+          placeholder="Write your birthday appreciation message..."
+          required
+        ></textarea>
+
+        <button type="submit" id="submitForm">
+          Submit appreciation
+        </button>
+      </form>
+    </section>
+
+    <div id="status" role="status" aria-live="polite"></div>
+
+    <footer>
+      Made with appreciation.
+    </footer>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>
