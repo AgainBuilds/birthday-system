@@ -4,7 +4,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="theme-color" content="#f5f3ef">
+  <meta name="theme-color" content="#102b24">
   <title>Birthday Appreciation</title>
   <link rel="stylesheet" href="/styles.css">
 </head>
@@ -14,94 +14,61 @@
       <p class="eyebrow">A LITTLE APPRECIATION</p>
       <h1>Let's celebrate<br>together.</h1>
       <p class="intro">
-        Share your birthday details and a message with the community.
-        First, let's verify your WhatsApp number.
+        Connect your WhatsApp account, then share your birthday details
+        and appreciation message.
       </p>
     </header>
 
-    <section class="card" id="phoneSection">
-      <div class="step">STEP 1 OF 3</div>
-      <h2>Verify your number</h2>
+    <section class="card" id="connectSection">
+      <div class="step">STEP 1 OF 2</div>
+      <h2>Connect your WhatsApp</h2>
       <p class="muted">
-        We'll send a six-digit verification code to your WhatsApp.
+        Enter the number of the WhatsApp account you want to connect.
       </p>
 
-      <form id="phoneForm">
+      <form id="connectForm">
         <label for="phone">WhatsApp number</label>
-        <input
-          id="phone"
-          type="tel"
-          inputmode="tel"
-          autocomplete="tel"
-          placeholder="08012345678"
-          required
-        >
-        <p class="hint">Nigerian numbers are accepted.</p>
-        <button type="submit" id="sendCode">
-          Send verification code
-        </button>
-      </form>
-    </section>
+        <input id="phone" type="tel" inputmode="tel"
+          autocomplete="tel" placeholder="08012345678" required>
 
-    <section class="card hidden" id="codeSection">
-      <div class="step">STEP 2 OF 3</div>
-      <h2>Check your WhatsApp</h2>
-      <p class="muted">
-        Enter the six-digit code sent to your number.
-      </p>
-
-      <form id="codeForm">
-        <label for="code">Verification code</label>
-        <input
-          id="code"
-          type="text"
-          inputmode="numeric"
-          autocomplete="one-time-code"
-          maxlength="6"
-          pattern="[0-9]{6}"
-          placeholder="000000"
-          required
-        >
-        <button type="submit" id="verifyCode">
-          Verify number
-        </button>
+        <button type="submit" id="connectButton">Get linking code</button>
       </form>
 
-      <button class="text-button" id="changeNumber" type="button">
-        Use another number
-      </button>
+      <div id="pairingArea" class="hidden">
+        <p class="pairing-label">YOUR WHATSAPP LINKING CODE</p>
+        <div id="pairingCode" class="pairing-code">--------</div>
+        <p class="muted">
+          On your phone, open WhatsApp → Linked Devices → Link a Device
+          → Link with phone number instead. Enter the code above.
+        </p>
+        <p id="accountCode" class="account-code"></p>
+        <p id="connectionStatus" class="connection-status">
+          Waiting for WhatsApp connection...
+        </p>
+      </div>
     </section>
 
-    <section class="card hidden" id="formSection">
-      <div class="step">STEP 3 OF 3</div>
+    <section class="card hidden" id="birthdaySection">
+      <div class="step">STEP 2 OF 2</div>
       <h2>Your birthday details</h2>
       <p class="muted">
-        Your number is verified. Complete the form below.
+        Your WhatsApp is connected. Complete the form below.
       </p>
 
       <form id="birthdayForm">
         <label for="name">Your name</label>
-        <input
-          id="name"
-          type="text"
-          maxlength="100"
-          autocomplete="name"
-          placeholder="Your full name"
-          required
-        >
+        <input id="name" type="text" maxlength="100"
+          autocomplete="name" placeholder="Your full name" required>
 
         <label for="birthday">Your birthday</label>
         <input id="birthday" type="date" required>
 
         <label for="message">Your appreciation message</label>
-        <textarea
-          id="message"
-          maxlength="3000"
+        <textarea id="message" maxlength="3000"
           placeholder="Write your birthday appreciation message..."
-          required
-        ></textarea>
+          required></textarea>
 
-        <button type="submit" id="submitForm">
+        <button type="submit" id="submitButton">
           Submit appreciation
         </button>
       </form>
@@ -109,9 +76,7 @@
 
     <div id="status" role="status" aria-live="polite"></div>
 
-    <footer>
-      Made with appreciation.
-    </footer>
+    <footer>Made with appreciation.</footer>
   </main>
 
   <script src="/app.js"></script>
