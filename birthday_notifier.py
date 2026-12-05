@@ -26,7 +26,7 @@ SPREADSHEET_ID = os.getenv("SPREADSHEET_ID", "")
 
 SHEET_RANGE = os.getenv(
     "GOOGLE_SHEET_READ_RANGE",
-    "'Form Responses 1'!A:G"
+    "'Form Responses 1'!A:F"
 )
 
 GOOGLE_SERVICE_ACCOUNT_JSON = os.getenv(
@@ -34,9 +34,12 @@ GOOGLE_SERVICE_ACCOUNT_JSON = os.getenv(
     ""
 )
 
+# Railway injects PORT. Use it for the internal API connection.
+API_PORT = os.getenv("PORT", "3000")
+
 BOT_URL = os.getenv(
     "BOT_URL",
-    "http://127.0.0.1:3000/send"
+    f"http://127.0.0.1:{API_PORT}/send"
 )
 
 BOT_API_TOKEN = os.getenv("BOT_API_TOKEN", "")
@@ -237,33 +240,26 @@ def clean(value):
 def get_row_data(row):
 
     """
-    Expected spreadsheet columns:
+    Actual spreadsheet columns:
 
     A = Timestamp
     B = Full Name
-    C = Celebrant WhatsApp Number
-    D = Message
-    E = Date of Birth
-    F = Birthday Message
-    G = Account ID
+    C = WhatsApp Number
+    D = Date of Birth
+    E = Birthday Message
+    F = Account ID
     """
 
     row = list(row)
 
-    while len(row) < 7:
+    while len(row) < 6:
         row.append("")
 
     name = clean(row[1])
-
     phone = clean(row[2])
-
-    birthday = parse_birthday(row[4])
-
-    birthday_message = (
-        clean(row[5]) or clean(row[3])
-    )
-
-    account_code = clean(row[6]).upper()
+    birthday = parse_birthday(row[3])
+    birthday_message = clean(row[4])
+    account_code = clean(row[5]).upper()
 
     if not name:
         return None
@@ -272,6 +268,10 @@ def get_row_data(row):
         return None
 
     if birthday is None:
+        logger.warning(
+            "Skipping %s: invalid or missing date of birth.",
+            name
+        )
         return None
 
     if not valid_account_code(account_code):
@@ -311,16 +311,19 @@ def load_sent_log():
             if isinstance(data, dict):
                 return data
 
+            raise RuntimeError(
+                "Sent log is not a valid JSON object."
+            )
+
     except FileNotFoundError:
-        pass
+        return {}
 
-    except json.JSONDecodeError:
+    except json.JSONDecodeError as exc:
 
-        logger.error(
-            "Sent log is corrupted. Starting a new log."
-        )
-
-    return {}
+        raise RuntimeError(
+            "Sent log is corrupted. Refusing to reset it "
+            "because that could cause duplicate messages."
+        ) from exc
 
 
 def save_sent_log(data):
@@ -418,7 +421,6 @@ def send_birthday(item):
 def process_birthdays(dry_run=False):
 
     now = datetime.now(WAT)
-
     today = now.date()
 
     logger.info(
@@ -552,6 +554,16 @@ def run_scheduler():
     logger.info(
         "Scan interval: %s seconds",
         CHECK_INTERVAL
+    )
+
+    logger.info(
+        "Google Sheet range: %s",
+        SHEET_RANGE
+    )
+
+    logger.info(
+        "Internal Birthday API: %s",
+        BOT_URL
     )
 
     last_scan = None
