@@ -5,78 +5,116 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="theme-color" content="#102b24">
-  <title>Birthday Appreciation</title>
+  <title>Birthday Bot</title>
   <link rel="stylesheet" href="/styles.css">
 </head>
+
 <body>
   <main class="container">
+
     <header class="header">
-      <p class="eyebrow">A LITTLE APPRECIATION</p>
+      <p class="eyebrow">BIRTHDAY BOT</p>
+
       <h1>Let's celebrate<br>together.</h1>
+
       <p class="intro">
-        Connect your WhatsApp account, then share your birthday details
-        and appreciation message.
+        Connect your WhatsApp account. Once connected,
+        you'll receive your personal birthday form link
+        for your groups.
       </p>
     </header>
 
     <section class="card" id="connectSection">
-      <div class="step">STEP 1 OF 2</div>
+
+      <div class="step">CONNECT YOUR ACCOUNT</div>
+
       <h2>Connect your WhatsApp</h2>
+
       <p class="muted">
-        Enter the number of the WhatsApp account you want to connect.
+        Enter the WhatsApp number you want Birthday Bot
+        to use for checking your groups and sending
+        birthday announcements.
       </p>
 
       <form id="connectForm">
-        <label for="phone">WhatsApp number</label>
-        <input id="phone" type="tel" inputmode="tel"
-          autocomplete="tel" placeholder="08012345678" required>
 
-        <button type="submit" id="connectButton">Get linking code</button>
+        <label for="phone">Your WhatsApp number</label>
+
+        <input
+          id="phone"
+          type="tel"
+          inputmode="tel"
+          autocomplete="tel"
+          placeholder="08012345678"
+          required
+        >
+
+        <button type="submit" id="connectButton">
+          Get linking code
+        </button>
+
       </form>
 
       <div id="pairingArea" class="hidden">
-        <p class="pairing-label">YOUR WHATSAPP LINKING CODE</p>
-        <div id="pairingCode" class="pairing-code">--------</div>
-        <p class="muted">
-          On your phone, open WhatsApp → Linked Devices → Link a Device
-          → Link with phone number instead. Enter the code above.
+
+        <p class="pairing-label">
+          YOUR WHATSAPP LINKING CODE
         </p>
+
+        <div id="pairingCode" class="pairing-code">
+          --------
+        </div>
+
+        <p class="muted">
+          Open WhatsApp → Linked Devices →
+          Link a Device → Link with phone number instead.
+          Enter the code above.
+        </p>
+
         <p id="accountCode" class="account-code"></p>
+
         <p id="connectionStatus" class="connection-status">
           Waiting for WhatsApp connection...
         </p>
+
       </div>
+
     </section>
 
     <section class="card hidden" id="birthdaySection">
-      <div class="step">STEP 2 OF 2</div>
-      <h2>Your birthday details</h2>
+
+      <div class="step">ACCOUNT CONNECTED</div>
+
+      <h2>Your account is ready</h2>
+
       <p class="muted">
-        Your WhatsApp is connected. Complete the form below.
+        Your WhatsApp account is connected.
+        Use your personal form link whenever you want
+        to register a celebrant in your groups.
       </p>
 
-      <form id="birthdayForm">
-        <label for="name">Your name</label>
-        <input id="name" type="text" maxlength="100"
-          autocomplete="name" placeholder="Your full name" required>
+      <p id="readyAccountCode" class="account-code"></p>
 
-        <label for="birthday">Your birthday</label>
-        <input id="birthday" type="date" required>
+      <a
+        id="formLink"
+        class="primary-link hidden"
+        href="#"
+        target="_blank"
+        rel="noopener noreferrer"
+      >
+        Open birthday form
+      </a>
 
-        <label for="message">Your appreciation message</label>
-        <textarea id="message" maxlength="3000"
-          placeholder="Write your birthday appreciation message..."
-          required></textarea>
+      <p id="formHelp" class="muted form-help"></p>
 
-        <button type="submit" id="submitButton">
-          Submit appreciation
-        </button>
-      </form>
     </section>
 
     <div id="status" role="status" aria-live="polite"></div>
 
-    <footer>Made with appreciation.</footer>
+    <footer>
+      Your account stays registered when the server restarts.
+    </footer>
+
   </main>
 
   <script src="/app.js"></script>
