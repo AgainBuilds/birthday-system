@@ -11,6 +11,7 @@ const POLL_INTERVAL = 3000;
 const MAX_POLLS = 200;
 
 let polling = false;
+let pollGeneration = 0;
 let currentPairingCode = "";
 
 const elements = {};
@@ -26,6 +27,7 @@ function getElements() {
         "pairing-code",
         "copy-code-button",
         "new-code-button",
+        "restart-registration-button",
         "connection-status",
         "pairing-error",
         "success-section",
@@ -157,6 +159,7 @@ function showPairing(pairingCode) {
 
     show(elements["pairing-section"]);
     hide(elements["connection-section"]);
+    hide(elements["success-section"]);
 
     if (elements["connection-status"]) {
         elements["connection-status"].textContent =
@@ -195,9 +198,7 @@ function showSuccess(data) {
 async function checkConnectionStatus() {
     const token = localStorage.getItem(SESSION_KEY);
 
-    if (!token) {
-        return null;
-    }
+    if (!token) return null;
 
     return apiRequest(
         "/api/connect-status",
@@ -209,12 +210,15 @@ async function pollConnection() {
     if (polling) return;
 
     polling = true;
+    const generation = ++pollGeneration;
 
     try {
         for (let attempt = 0; attempt < MAX_POLLS; attempt++) {
             await new Promise(resolve => {
                 window.setTimeout(resolve, POLL_INTERVAL);
             });
+
+            if (generation !== pollGeneration) return;
 
             let status;
 
@@ -236,6 +240,8 @@ async function pollConnection() {
                 continue;
             }
 
+            if (generation !== pollGeneration) return;
+
             if (status && status.connected) {
                 showSuccess(status);
                 showToast("WhatsApp connected successfully!");
@@ -243,15 +249,22 @@ async function pollConnection() {
             }
         }
 
-        if (elements["connection-status"]) {
+        if (
+            generation === pollGeneration &&
+            elements["connection-status"]
+        ) {
             elements["connection-status"].textContent =
                 "Connection is taking longer than expected. " +
                 "Keep this page open and check WhatsApp.";
         }
     } catch (error) {
-        setMessage(elements["pairing-error"], error.message);
+        if (generation === pollGeneration) {
+            setMessage(elements["pairing-error"], error.message);
+        }
     } finally {
-        polling = false;
+        if (generation === pollGeneration) {
+            polling = false;
+        }
     }
 }
 
@@ -338,7 +351,7 @@ async function generateNewPairingCode() {
 
         if (!token) {
             throw new Error(
-                "Your saved session is missing. Please reconnect."
+                "Your saved session is missing. Please start a new registration."
             );
         }
 
@@ -366,6 +379,41 @@ async function generateNewPairingCode() {
     } finally {
         setButtonLoading(button, false);
     }
+}
+
+function restartRegistration() {
+    const confirmed = window.confirm(
+        "Start a new registration? Your existing Account ID and birthday records will be preserved."
+    );
+
+    if (!confirmed) return;
+
+    // Stop the previous polling loop.
+    pollGeneration++;
+    polling = false;
+    currentPairingCode = "";
+
+    // Clear only the browser's saved token.
+    // This does not delete the Railway account or session registry.
+    localStorage.removeItem(SESSION_KEY);
+
+    hide(elements["pairing-section"]);
+    hide(elements["success-section"]);
+    hide(elements["pairing-error"]);
+    hide(elements["connection-error"]);
+
+    show(elements["connection-section"]);
+
+    if (elements["pairing-code"]) {
+        elements["pairing-code"].textContent = "--------";
+    }
+
+    if (elements["phone-number"]) {
+        elements["phone-number"].value = "";
+        elements["phone-number"].focus();
+    }
+
+    showToast("Enter your WhatsApp number to register again.");
 }
 
 async function copyPairingCode() {
@@ -454,7 +502,7 @@ async function restoreSession() {
             return;
         }
 
-        // Keep the token when the server is temporarily unavailable.
+        // Keep the token if the server is temporarily unavailable.
         hide(elements["connection-section"]);
         show(elements["pairing-section"]);
 
@@ -499,6 +547,13 @@ function initialize() {
         elements["new-code-button"].addEventListener(
             "click",
             generateNewPairingCode
+        );
+    }
+
+    if (elements["restart-registration-button"]) {
+        elements["restart-registration-button"].addEventListener(
+            "click",
+            restartRegistration
         );
     }
 
