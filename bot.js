@@ -7,11 +7,37 @@ const path = require("path");
 const crypto = require("crypto");
 const pino = require("pino");
 
-const {
-  default: makeWASocket,
-  useMultiFileAuthState,
-  DisconnectReason
-} = require("@whiskeysockets/baileys");
+let makeWASocket;
+let useMultiFileAuthState;
+let DisconnectReason;
+let baileysLoadPromise = null;
+
+async function loadBaileys() {
+  if (makeWASocket && useMultiFileAuthState && DisconnectReason) return;
+
+  if (!baileysLoadPromise) {
+    baileysLoadPromise = import("@whiskeysockets/baileys")
+      .then(module => {
+        makeWASocket = module.default;
+        useMultiFileAuthState = module.useMultiFileAuthState;
+        DisconnectReason = module.DisconnectReason;
+
+        if (
+          typeof makeWASocket !== "function" ||
+          typeof useMultiFileAuthState !== "function" ||
+          !DisconnectReason
+        ) {
+          throw new Error("Baileys loaded, but required exports are missing.");
+        }
+      })
+      .catch(error => {
+        baileysLoadPromise = null;
+        throw error;
+      });
+  }
+
+  await baileysLoadPromise;
+}
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = "0.0.0.0";
@@ -46,11 +72,56 @@ const accounts = new Map();
 const sockets = new Map();
 const authStates = new Map();
 const connected = new Set();
+const pairingReady = new Set();
 const starting = new Map();
 const reconnectTimers = new Map();
 const pairAttempts = new Map();
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+function waitForPairingReady(sock, accountCode, timeoutMs = 20000) {
+  if (pairingReady.has(accountCode)) return Promise.resolve();
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+
+    const cleanup = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      sock.ev.off("connection.update", onUpdate);
+    };
+
+    const onUpdate = update => {
+      if (
+        update.connection === "connecting" ||
+        Boolean(update.qr) ||
+        update.connection === "open"
+      ) {
+        pairingReady.add(accountCode);
+        cleanup();
+        resolve();
+      } else if (update.connection === "close") {
+        cleanup();
+        reject(
+          update.lastDisconnect?.error ||
+          new Error("WhatsApp closed the connection before pairing was ready.")
+        );
+      }
+    };
+
+    const timeout = setTimeout(() => {
+      cleanup();
+      reject(
+        new Error(
+          "WhatsApp did not become ready for pairing within 20 seconds. Please try again."
+        )
+      );
+    }, timeoutMs);
+
+    sock.ev.on("connection.update", onUpdate);
+  });
+}
 
 function sendJson(res, status, data) {
   res.writeHead(status, {
@@ -276,6 +347,8 @@ async function connectAccount(phone, suppliedToken) {
 }
 
 async function startAccount(account, requestPairing = false) {
+  await loadBaileys();
+
   const code = account.accountCode;
 
   if (starting.has(code)) {
@@ -313,6 +386,14 @@ async function startAccount(account, requestPairing = false) {
     sock.ev.on("connection.update", update => {
       const { connection, lastDisconnect } = update;
 
+      if (
+        connection === "connecting" ||
+        Boolean(update.qr) ||
+        connection === "open"
+      ) {
+        pairingReady.add(code);
+      }
+
       if (connection === "open") {
         connected.add(code);
         console.log(`WhatsApp connected: ${code}`);
@@ -320,6 +401,7 @@ async function startAccount(account, requestPairing = false) {
 
       if (connection === "close") {
         connected.delete(code);
+        pairingReady.delete(code);
 
         const status =
           lastDisconnect?.error?.output?.statusCode;
@@ -327,6 +409,7 @@ async function startAccount(account, requestPairing = false) {
         if (status === DisconnectReason.loggedOut) {
           sockets.delete(code);
           authStates.delete(code);
+          pairingReady.delete(code);
           console.log(`${code} logged out. Re-link required.`);
           return;
         }
@@ -353,7 +436,7 @@ async function startAccount(account, requestPairing = false) {
     let pairingCode = null;
 
     if (!state.creds.registered && requestPairing) {
-      await sleep(1500);
+      await waitForPairingReady(sock, code);
       pairingCode = await sock.requestPairingCode(account.phone);
     }
 
@@ -534,7 +617,6 @@ async function handleApi(req, res, url) {
     }
   }
 
-  // Generate a replacement pairing code for an existing account.
   if (
     req.method === "POST" &&
     url.pathname === "/api/new-pairing-code"
@@ -573,6 +655,7 @@ async function handleApi(req, res, url) {
       const state = authStates.get(account.accountCode);
 
       if (sock && state && !state.creds.registered) {
+        await waitForPairingReady(sock, account.accountCode);
         pairingCode = await sock.requestPairingCode(account.phone);
       } else if (!sock) {
         const result = await startAccount(account, true);
@@ -670,8 +753,6 @@ async function handleApi(req, res, url) {
   return sendJson(res, 404, { error: "Not found." });
 }
 
-loadRegistry();
-
 const server = http.createServer(async (req, res) => {
   const url = new URL(
     req.url,
@@ -695,19 +776,29 @@ const server = http.createServer(async (req, res) => {
   return sendJson(res, 404, { error: "Not found." });
 });
 
-server.listen(PORT, HOST, async () => {
-  console.log(`Birthday Bot API listening on ${HOST}:${PORT}`);
+async function boot() {
+  await loadBaileys();
+  loadRegistry();
 
-  for (const account of accounts.values()) {
-    try {
-      await startAccount(account, false);
-    } catch (error) {
-      console.error(
-        `Restore failed (${account.accountCode}):`,
-        error.message
-      );
+  server.listen(PORT, HOST, async () => {
+    console.log(`Birthday Bot API listening on ${HOST}:${PORT}`);
+
+    for (const account of accounts.values()) {
+      try {
+        await startAccount(account, false);
+      } catch (error) {
+        console.error(
+          `Restore failed (${account.accountCode}):`,
+          error.message
+        );
+      }
     }
-  }
+  });
+}
+
+boot().catch(error => {
+  console.error("Birthday Bot startup failed:", error);
+  process.exit(1);
 });
 
 function shutdown() {
