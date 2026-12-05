@@ -1,0 +1,348 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="theme-color" content="#101329">
+
+    <title>Birthday Bot — Celebrate Every Birthday</title>
+
+    <meta
+        name="description"
+        content="Connect your WhatsApp account and automate birthday celebrations with personalized messages."
+    >
+
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+
+    <link
+        href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700;800&family=Outfit:wght@400;500;600;700;800&display=swap"
+        rel="stylesheet"
+    >
+
+    <link rel="stylesheet" href="styles.css">
+
+    <script src="config.js" defer></script>
+    <script src="app.js" defer></script>
+</head>
+
+<body>
+    <div class="background-glow glow-one"></div>
+    <div class="background-glow glow-two"></div>
+
+    <header class="site-header">
+        <a href="./" class="brand">
+            <div class="brand-icon">🎂</div>
+
+            <div class="brand-text">
+                <strong>Birthday Bot</strong>
+                <span>Make every birthday special</span>
+            </div>
+        </a>
+
+        <div class="header-status">
+            <span class="status-dot"></span>
+            <span>Birthday celebrations, automated</span>
+        </div>
+    </header>
+
+    <main class="main-container">
+
+        <section class="hero">
+            <div class="hero-badge">
+                ✨ YOUR PERSONAL BIRTHDAY ASSISTANT
+            </div>
+
+            <h1>
+                Never miss a chance
+                to <span>celebrate.</span>
+            </h1>
+
+            <p class="hero-description">
+                Connect your WhatsApp account once.
+                Birthday Bot will help you celebrate the people
+                who matter with personal messages and group announcements.
+            </p>
+
+            <div class="hero-decoration" aria-hidden="true">
+                <span>🎂</span>
+                <span>🎈</span>
+                <span>🎉</span>
+                <span>🎁</span>
+                <span>🥳</span>
+            </div>
+        </section>
+
+        <section class="connection-card" id="connection-card">
+
+            <div id="connection-section">
+                <div class="card-heading">
+                    <div class="step-number">01</div>
+
+                    <div>
+                        <h2>Connect your WhatsApp</h2>
+                        <p>
+                            Enter the WhatsApp number you want
+                            Birthday Bot to use for celebrations.
+                        </p>
+                    </div>
+                </div>
+
+                <form id="connection-form">
+                    <label for="phone-number">
+                        Your WhatsApp number
+                    </label>
+
+                    <div class="phone-input-wrapper">
+                        <span class="country-code">🇳🇬 +234</span>
+
+                        <input
+                            id="phone-number"
+                            name="phone"
+                            type="tel"
+                            inputmode="numeric"
+                            autocomplete="tel"
+                            placeholder="8012345678"
+                            maxlength="15"
+                            required
+                        >
+                    </div>
+
+                    <p class="input-hint">
+                        Enter the number of the WhatsApp account
+                        that will send birthday messages.
+                        Do not enter the celebrant's number here.
+                    </p>
+
+                    <button
+                        type="submit"
+                        id="connect-button"
+                        class="primary-button"
+                    >
+                        Connect WhatsApp
+                        <span>→</span>
+                    </button>
+                </form>
+
+                <div
+                    id="connection-error"
+                    class="error-message hidden"
+                    role="alert"
+                ></div>
+            </div>
+
+            <section id="pairing-section" class="hidden">
+                <div class="pairing-divider"></div>
+
+                <div class="pairing-heading">
+                    <div class="step-number">02</div>
+
+                    <div>
+                        <h2>Link your WhatsApp</h2>
+                        <p>
+                            Use the code below to connect your
+                            WhatsApp account securely.
+                        </p>
+                    </div>
+                </div>
+
+                <div class="pairing-code-container">
+                    <span class="pairing-label">
+                        YOUR WHATSAPP PAIRING CODE
+                    </span>
+
+                    <div
+                        id="pairing-code"
+                        class="pairing-code"
+                    >
+                        --------
+                    </div>
+
+                    <button
+                        type="button"
+                        id="copy-code-button"
+                        class="copy-button"
+                    >
+                        Copy pairing code
+                    </button>
+                </div>
+
+                <div class="instructions">
+                    <h3>How to link your account</h3>
+
+                    <ol>
+                        <li>Open WhatsApp on your phone.</li>
+                        <li>Open <strong>Settings</strong>.</li>
+                        <li>Select <strong>Linked Devices</strong>.</li>
+                        <li>Tap <strong>Link a Device</strong>.</li>
+                        <li>Select <strong>Link with phone number instead</strong>.</li>
+                        <li>Enter the pairing code shown above.</li>
+                    </ol>
+                </div>
+
+                <div
+                    id="connection-status"
+                    class="status-message"
+                    aria-live="polite"
+                >
+                    Waiting for WhatsApp connection...
+                </div>
+
+                <div
+                    id="pairing-error"
+                    class="error-message hidden"
+                    role="alert"
+                ></div>
+            </section>
+
+            <section id="success-section" class="hidden">
+                <div class="pairing-divider"></div>
+
+                <div class="success-icon">✓</div>
+
+                <div class="success-heading">
+                    <span class="success-tag">
+                        WHATSAPP CONNECTED
+                    </span>
+
+                    <h2>You're all set!</h2>
+
+                    <p>
+                        Your WhatsApp account is now connected.
+                        Your personal registration link is ready.
+                    </p>
+                </div>
+
+                <div class="account-box">
+                    <span>YOUR PERMANENT ACCOUNT ID</span>
+
+                    <strong id="account-code">
+                        BB-XXXXXXXX
+                    </strong>
+
+                    <p>
+                        This ID is generated automatically.
+                        It connects birthday registrations to your
+                        WhatsApp account.
+                    </p>
+                </div>
+
+                <div class="form-next-step">
+                    <div class="step-number">03</div>
+
+                    <div>
+                        <h3>Register a birthday</h3>
+
+                        <p>
+                            Open your personal form link and submit
+                            the celebrant's details. Enter the
+                            celebrant's WhatsApp number there,
+                            not your connector number.
+                        </p>
+                    </div>
+                </div>
+
+                <a
+                    id="form-link"
+                    class="primary-button form-button"
+                    href="#"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                >
+                    Open birthday registration form
+                    <span>→</span>
+                </a>
+
+                <p
+                    id="form-warning"
+                    class="form-warning hidden"
+                    role="alert"
+                >
+                    Your form link is not configured yet.
+                    Please contact the administrator.
+                </p>
+
+                <p class="account-note">
+                    Keep your Account ID private.
+                    Your registration link is associated with
+                    your connected WhatsApp account.
+                </p>
+            </section>
+        </section>
+
+        <section class="how-it-works">
+            <div class="section-heading">
+                <span>SIMPLE. PERSONAL. AUTOMATIC.</span>
+                <h2>How Birthday Bot works</h2>
+            </div>
+
+            <div class="feature-grid">
+                <article class="feature-card">
+                    <div class="feature-icon">📱</div>
+
+                    <div>
+                        <h3>Connect once</h3>
+                        <p>
+                            Link the WhatsApp account you want
+                            to use for birthday celebrations.
+                        </p>
+                    </div>
+                </article>
+
+                <article class="feature-card">
+                    <div class="feature-icon">📝</div>
+
+                    <div>
+                        <h3>Register birthdays</h3>
+                        <p>
+                            Submit celebrant details and a
+                            personal birthday message.
+                        </p>
+                    </div>
+                </article>
+
+                <article class="feature-card">
+                    <div class="feature-icon">🎉</div>
+
+                    <div>
+                        <h3>Celebrate automatically</h3>
+                        <p>
+                            The bot sends the celebrant a message
+                            and announces in eligible groups.
+                        </p>
+                    </div>
+                </article>
+            </div>
+        </section>
+
+        <section class="privacy-note">
+            <span>🔒</span>
+
+            <p>
+                <strong>Your account matters.</strong>
+                Your WhatsApp connection is stored separately
+                from other users' connections. Birthday Bot
+                only announces in groups belonging to your
+                connected account where the celebrant is identified
+                as a member. Do not share your pairing code.
+            </p>
+        </section>
+    </main>
+
+    <footer class="site-footer">
+        <div class="footer-brand">🎂 Birthday Bot</div>
+
+        <p>Making birthdays a little more memorable.</p>
+
+        <span>Automated celebrations, made personal.</span>
+    </footer>
+
+    <div
+        id="toast"
+        class="toast hidden"
+        role="status"
+        aria-live="polite"
+    ></div>
+</body>
+</html>
