@@ -3,34 +3,26 @@
 
 set -Eeuo pipefail
 
+echo "Starting Birthday Bot..."
+
 mkdir -p "${AUTH_DIR:-/data/auth_info}"
+mkdir -p /data
 
-mkdir -p "$(dirname "${SENT_LOG_FILE:-/data/sent_log.json}")"
-
+# Start the WhatsApp API server
 node bot.js &
-NODE_PID=$!
+BOT_PID=$!
 
+# Start the birthday notifier
 python birthday_notifier.py &
 NOTIFIER_PID=$!
 
-shutdown() {
-  echo "Stopping Birthday Bot processes..."
-
-  kill "$NODE_PID" "$NOTIFIER_PID" 2>/dev/null || true
+# Stop both processes if either one exits
+cleanup() {
+    echo "Stopping Birthday Bot..."
+    kill "$BOT_PID" "$NOTIFIER_PID" 2>/dev/null || true
+    wait "$BOT_PID" "$NOTIFIER_PID" 2>/dev/null || true
 }
 
-trap shutdown SIGINT SIGTERM
+trap cleanup EXIT INT TERM
 
-set +e
-
-wait -n "$NODE_PID" "$NOTIFIER_PID"
-
-STATUS=$?
-
-set -e
-
-shutdown
-
-wait "$NODE_PID" "$NOTIFIER_PID" 2>/dev/null || true
-
-exit "$STATUS"
+wait -n "$BOT_PID" "$NOTIFIER_PID"
