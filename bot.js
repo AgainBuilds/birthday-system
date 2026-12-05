@@ -21,7 +21,6 @@ const AUTH_DIR = path.resolve(
 );
 
 const REGISTRY_FILE = path.join(AUTH_DIR, "accounts.json");
-
 const BOT_API_TOKEN = process.env.BOT_API_TOKEN || "";
 
 const FORM_URL =
@@ -32,11 +31,7 @@ const FORM_ACCOUNT_ENTRY =
   process.env.GOOGLE_FORM_ACCOUNT_ENTRY || "";
 
 const MAX_BODY_SIZE = 32 * 1024;
-
-const PAIR_LIMIT = Number(
-  process.env.PAIRING_LIMIT_PER_HOUR || 5
-);
-
+const PAIR_LIMIT = Number(process.env.PAIRING_LIMIT_PER_HOUR || 5);
 const PAIR_WINDOW_MS = 60 * 60 * 1000;
 
 const ALLOWED_ORIGINS = (
@@ -54,9 +49,7 @@ const starting = new Map();
 const reconnectTimers = new Map();
 const pairAttempts = new Map();
 
-const sleep = ms =>
-  new Promise(resolve => setTimeout(resolve, ms));
-
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 function sendJson(res, status, data) {
   res.writeHead(status, {
@@ -68,26 +61,19 @@ function sendJson(res, status, data) {
   res.end(JSON.stringify(data));
 }
 
-
 function cors(req, res) {
   const origin = req.headers.origin;
 
   if (origin && ALLOWED_ORIGINS.includes(origin)) {
     res.setHeader("Access-Control-Allow-Origin", origin);
     res.setHeader("Vary", "Origin");
-
-    res.setHeader(
-      "Access-Control-Allow-Methods",
-      "GET, POST, OPTIONS"
-    );
-
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
     res.setHeader(
       "Access-Control-Allow-Headers",
       "Content-Type, Authorization"
     );
   }
 }
-
 
 function normalizePhone(value) {
   let digits = String(value || "").replace(/\D/g, "");
@@ -99,14 +85,11 @@ function normalizePhone(value) {
   }
 
   if (!/^234\d{10}$/.test(digits)) {
-    throw new Error(
-      "Enter a valid Nigerian WhatsApp number."
-    );
+    throw new Error("Enter a valid Nigerian WhatsApp number.");
   }
 
   return digits;
 }
-
 
 function readBody(req) {
   return new Promise((resolve, reject) => {
@@ -133,21 +116,19 @@ function readBody(req) {
   });
 }
 
-
 function saveRegistry() {
   fs.mkdirSync(AUTH_DIR, { recursive: true });
 
-  const tmp = REGISTRY_FILE + ".tmp";
+  const temporary = REGISTRY_FILE + ".tmp";
 
   fs.writeFileSync(
-    tmp,
+    temporary,
     JSON.stringify([...accounts.values()], null, 2),
     { mode: 0o600 }
   );
 
-  fs.renameSync(tmp, REGISTRY_FILE);
+  fs.renameSync(temporary, REGISTRY_FILE);
 }
-
 
 function loadRegistry() {
   fs.mkdirSync(AUTH_DIR, { recursive: true });
@@ -172,11 +153,8 @@ function loadRegistry() {
     }
   }
 
-  console.log(
-    `Restored ${accounts.size} WhatsApp account(s).`
-  );
+  console.log(`Restored ${accounts.size} WhatsApp account(s).`);
 }
-
 
 function makeAccountCode() {
   let code;
@@ -190,7 +168,6 @@ function makeAccountCode() {
   return code;
 }
 
-
 function tokenHash(token) {
   return crypto
     .createHash("sha256")
@@ -198,29 +175,27 @@ function tokenHash(token) {
     .digest("hex");
 }
 
+function accountOwnsToken(account, token) {
+  if (!account || !token) return false;
+
+  if (!/^[a-f0-9]{64}$/i.test(account.tokenHash || "")) {
+    return false;
+  }
+
+  const saved = Buffer.from(account.tokenHash, "hex");
+  const candidate = Buffer.from(tokenHash(token), "hex");
+
+  return (
+    saved.length === candidate.length &&
+    crypto.timingSafeEqual(saved, candidate)
+  );
+}
 
 function getAccountFromToken(token) {
   if (!token) return null;
 
-  const candidate = Buffer.from(
-    tokenHash(token),
-    "hex"
-  );
-
   for (const account of accounts.values()) {
-    if (!/^[a-f0-9]{64}$/i.test(account.tokenHash || "")) {
-      continue;
-    }
-
-    const saved = Buffer.from(
-      account.tokenHash,
-      "hex"
-    );
-
-    if (
-      saved.length === candidate.length &&
-      crypto.timingSafeEqual(saved, candidate)
-    ) {
+    if (accountOwnsToken(account, token)) {
       return account;
     }
   }
@@ -228,31 +203,22 @@ function getAccountFromToken(token) {
   return null;
 }
 
-
 function makeFormLink(accountCode) {
-  if (!FORM_URL) return null;
-
   if (!/^entry\.\d+$/.test(FORM_ACCOUNT_ENTRY)) {
     return null;
   }
 
   const link = new URL(FORM_URL);
-
-  link.searchParams.set(
-    FORM_ACCOUNT_ENTRY,
-    accountCode
-  );
+  link.searchParams.set(FORM_ACCOUNT_ENTRY, accountCode);
 
   return link.toString();
 }
 
-
 function checkPairLimit(ip) {
   const now = Date.now();
 
-  const previous = (
-    pairAttempts.get(ip) || []
-  ).filter(t => now - t < PAIR_WINDOW_MS);
+  const previous = (pairAttempts.get(ip) || [])
+    .filter(time => now - time < PAIR_WINDOW_MS);
 
   if (previous.length >= PAIR_LIMIT) {
     return false;
@@ -264,119 +230,26 @@ function checkPairLimit(ip) {
   return true;
 }
 
-
-async function startAccount(account, requestPairing = false) {
-  if (starting.has(account.accountCode)) {
-    return starting.get(account.accountCode);
-  }
-
-  const task = (async () => {
-    const sessionDir = path.join(
-      AUTH_DIR,
-      account.accountCode
-    );
-
-    fs.mkdirSync(sessionDir, { recursive: true });
-
-    const { state, saveCreds } =
-      await useMultiFileAuthState(sessionDir);
-
-    const sock = makeWASocket({
-      auth: state,
-      printQRInTerminal: false,
-      logger: pino({ level: "silent" }),
-      markOnlineOnConnect: false,
-      syncFullHistory: false,
-      shouldSyncHistoryMessage: () => false
-    });
-
-    sockets.set(account.accountCode, sock);
-
-    sock.ev.on("creds.update", saveCreds);
-
-    sock.ev.on("connection.update", update => {
-      const {
-        connection,
-        lastDisconnect
-      } = update;
-
-      if (connection === "open") {
-        connected.add(account.accountCode);
-
-        console.log(
-          `WhatsApp connected: ${account.accountCode}`
-        );
-      }
-
-      if (connection === "close") {
-        connected.delete(account.accountCode);
-
-        const status =
-          lastDisconnect?.error?.output?.statusCode;
-
-        if (status === DisconnectReason.loggedOut) {
-          sockets.delete(account.accountCode);
-
-          console.log(
-            `${account.accountCode} logged out. Re-link required.`
-          );
-
-          return;
-        }
-
-        if (reconnectTimers.has(account.accountCode)) {
-          clearTimeout(
-            reconnectTimers.get(account.accountCode)
-          );
-        }
-
-        const timer = setTimeout(() => {
-          reconnectTimers.delete(account.accountCode);
-
-          startAccount(account, false).catch(err => {
-            console.error(
-              "Reconnect failed:",
-              err.message
-            );
-          });
-        }, 8000);
-
-        reconnectTimers.set(account.accountCode, timer);
-      }
-    });
-
-    let pairingCode = null;
-
-    if (!state.creds.registered && requestPairing) {
-      await sleep(1500);
-
-      pairingCode = await sock.requestPairingCode(
-        account.phone
-      );
-    }
-
-    return {
-      pairingCode,
-      alreadyLinked: Boolean(state.creds.registered)
-    };
-  })();
-
-  starting.set(account.accountCode, task);
-
-  try {
-    return await task;
-  } finally {
-    starting.delete(account.accountCode);
-  }
-}
-
-
-async function connectAccount(phone) {
+/*
+ * A connector account gets one persistent browser token.
+ * Reconnecting with that token does not invalidate it.
+ * An existing account cannot be claimed using only its phone number.
+ */
+async function connectAccount(phone, suppliedToken) {
   let account = [...accounts.values()].find(
-    a => a.phone === phone
+    item => item.phone === phone
   );
 
-  if (!account) {
+  let token = suppliedToken;
+
+  if (account) {
+    if (!accountOwnsToken(account, suppliedToken)) {
+      throw new Error(
+        "This WhatsApp number already has an account. " +
+        "Use the browser where it was originally connected."
+      );
+    }
+  } else {
     account = {
       accountCode: makeAccountCode(),
       phone,
@@ -384,16 +257,12 @@ async function connectAccount(phone) {
       createdAt: new Date().toISOString()
     };
 
+    token = crypto.randomBytes(32).toString("hex");
+    account.tokenHash = tokenHash(token);
+
     accounts.set(account.accountCode, account);
+    saveRegistry();
   }
-
-  const token = crypto.randomBytes(32).toString("hex");
-
-  account.tokenHash = tokenHash(token);
-
-  account.lastRequestedAt = new Date().toISOString();
-
-  saveRegistry();
 
   let pairingCode = null;
 
@@ -410,31 +279,144 @@ async function connectAccount(phone) {
   };
 }
 
+async function startAccount(account, requestPairing = false) {
+  const code = account.accountCode;
 
-function participantMatches(participant, phone) {
-  const candidates = [
-    participant.id,
-    participant.jid,
-    participant.phoneNumber
-  ];
+  if (starting.has(code)) {
+    return starting.get(code);
+  }
 
-  return candidates.some(value => {
-    if (
-      typeof value !== "string" ||
-      value.includes("@lid")
-    ) {
-      return false;
+  if (sockets.has(code)) {
+    return {
+      pairingCode: null,
+      alreadyLinked: connected.has(code)
+    };
+  }
+
+  const task = (async () => {
+    const sessionDir = path.join(AUTH_DIR, code);
+    fs.mkdirSync(sessionDir, { recursive: true });
+
+    const { state, saveCreds } =
+      await useMultiFileAuthState(sessionDir);
+
+    const sock = makeWASocket({
+      auth: state,
+      printQRInTerminal: false,
+      logger: pino({ level: "silent" }),
+      markOnlineOnConnect: false,
+      syncFullHistory: false,
+      shouldSyncHistoryMessage: () => false
+    });
+
+    sockets.set(code, sock);
+    sock.ev.on("creds.update", saveCreds);
+
+    sock.ev.on("connection.update", update => {
+      const { connection, lastDisconnect } = update;
+
+      if (connection === "open") {
+        connected.add(code);
+        console.log(`WhatsApp connected: ${code}`);
+      }
+
+      if (connection === "close") {
+        connected.delete(code);
+
+        const status =
+          lastDisconnect?.error?.output?.statusCode;
+
+        if (status === DisconnectReason.loggedOut) {
+          sockets.delete(code);
+          console.log(`${code} logged out. Re-link required.`);
+          return;
+        }
+
+        sockets.delete(code);
+
+        if (reconnectTimers.has(code)) {
+          clearTimeout(reconnectTimers.get(code));
+        }
+
+        const timer = setTimeout(() => {
+          reconnectTimers.delete(code);
+
+          startAccount(account, false).catch(error => {
+            console.error("Reconnect failed:", error.message);
+          });
+        }, 8000);
+
+        reconnectTimers.set(code, timer);
+      }
+    });
+
+    let pairingCode = null;
+
+    if (!state.creds.registered && requestPairing) {
+      await sleep(1500);
+      pairingCode = await sock.requestPairingCode(account.phone);
     }
 
-    const digits = value
+    return {
+      pairingCode,
+      alreadyLinked: Boolean(state.creds.registered)
+    };
+  })();
+
+  starting.set(code, task);
+
+  try {
+    return await task;
+  } finally {
+    starting.delete(code);
+  }
+}
+
+/*
+ * WhatsApp may expose a participant as a normal phone JID,
+ * a LID, or a participant object containing phoneNumber.
+ * Try all available phone-bearing fields.
+ */
+async function participantMatches(sock, participant, phone) {
+  const candidates = [
+    participant?.phoneNumber,
+    participant?.jid,
+    participant?.id
+  ].filter(value => typeof value === "string");
+
+  for (const candidate of candidates) {
+    const digits = candidate
       .split("@")[0]
       .split(":")[0]
       .replace(/\D/g, "");
 
-    return digits === phone;
-  });
-}
+    if (digits === phone) return true;
+  }
 
+  const lid = candidates.find(value => value.includes("@lid"));
+
+  if (lid) {
+    try {
+      const mapping = sock.signalRepository?.lidMapping;
+
+      if (mapping?.getPNForLID) {
+        const pn = await mapping.getPNForLID(lid);
+        if (pn) {
+          const digits = String(pn)
+            .split("@")[0]
+            .split(":")[0]
+            .replace(/\D/g, "");
+
+          if (digits === phone) return true;
+        }
+      }
+    } catch (error) {
+      console.warn("Could not resolve WhatsApp LID:", error.message);
+    }
+  }
+
+  return false;
+}
 
 async function sendBirthday(accountCode, data) {
   const sock = sockets.get(accountCode);
@@ -471,17 +453,20 @@ async function sendBirthday(accountCode, data) {
   );
 
   const groups = await sock.groupFetchAllParticipating();
-
   let announcements = 0;
 
   for (const group of Object.values(groups)) {
-    if (
-      !(group.participants || []).some(
-        p => participantMatches(p, phone)
-      )
-    ) {
-      continue;
+    const participants = group.participants || [];
+    let isMember = false;
+
+    for (const participant of participants) {
+      if (await participantMatches(sock, participant, phone)) {
+        isMember = true;
+        break;
+      }
     }
+
+    if (!isMember) continue;
 
     await sleep(1500);
 
@@ -496,10 +481,10 @@ async function sendBirthday(accountCode, data) {
       });
 
       announcements++;
-    } catch (err) {
+    } catch (error) {
       console.error(
         `Group announcement failed (${group.id}):`,
-        err.message
+        error.message
       );
     }
   }
@@ -510,26 +495,17 @@ async function sendBirthday(accountCode, data) {
   };
 }
 
-
 async function handleApi(req, res, url) {
-  if (
-    req.method === "GET" &&
-    url.pathname === "/api/health"
-  ) {
+  if (req.method === "GET" && url.pathname === "/api/health") {
     return sendJson(res, 200, {
       ok: true,
       totalAccounts: accounts.size,
       connectedAccounts: connected.size,
-      formConfigured: Boolean(
-        makeFormLink("BB-00000000")
-      )
+      formConfigured: Boolean(makeFormLink("BB-00000000"))
     });
   }
 
-  if (
-    req.method === "POST" &&
-    url.pathname === "/api/connect"
-  ) {
+  if (req.method === "POST" && url.pathname === "/api/connect") {
     const ip = String(
       req.headers["x-forwarded-for"] ||
       req.socket.remoteAddress ||
@@ -545,15 +521,18 @@ async function handleApi(req, res, url) {
     try {
       const body = await readBody(req);
       const phone = normalizePhone(body.phone);
-      const result = await connectAccount(phone);
+      const result = await connectAccount(
+        phone,
+        String(body.token || "")
+      );
 
       return sendJson(res, 200, {
         ok: true,
         ...result
       });
-    } catch (err) {
+    } catch (error) {
       return sendJson(res, 400, {
-        error: err.message
+        error: error.message
       });
     }
   }
@@ -564,7 +543,6 @@ async function handleApi(req, res, url) {
   ) {
     try {
       const body = await readBody(req);
-
       const account = getAccountFromToken(
         String(body.token || "")
       );
@@ -575,9 +553,7 @@ async function handleApi(req, res, url) {
         });
       }
 
-      const isConnected = connected.has(
-        account.accountCode
-      );
+      const isConnected = connected.has(account.accountCode);
 
       return sendJson(res, 200, {
         ok: true,
@@ -590,32 +566,24 @@ async function handleApi(req, res, url) {
           makeFormLink(account.accountCode)
         )
       });
-    } catch (err) {
+    } catch (error) {
       return sendJson(res, 400, {
-        error: err.message
+        error: error.message
       });
     }
   }
 
-  if (
-    req.method === "POST" &&
-    url.pathname === "/send"
-  ) {
+  if (req.method === "POST" && url.pathname === "/send") {
     if (
       !BOT_API_TOKEN ||
       req.headers.authorization !== `Bearer ${BOT_API_TOKEN}`
     ) {
-      return sendJson(res, 401, {
-        error: "Unauthorized."
-      });
+      return sendJson(res, 401, { error: "Unauthorized." });
     }
 
     try {
       const body = await readBody(req);
-
-      const code = String(
-        body.account_code || ""
-      ).toUpperCase();
+      const code = String(body.account_code || "").toUpperCase();
 
       if (
         !/^BB-[A-F0-9]{8}$/.test(code) ||
@@ -626,23 +594,17 @@ async function handleApi(req, res, url) {
         });
       }
 
-      return sendJson(
-        res,
-        200,
-        await sendBirthday(code, body)
-      );
-    } catch (err) {
+      const result = await sendBirthday(code, body);
+      return sendJson(res, 200, result);
+    } catch (error) {
       return sendJson(res, 500, {
-        error: err.message
+        error: error.message
       });
     }
   }
 
-  return sendJson(res, 404, {
-    error: "Not found."
-  });
+  return sendJson(res, 404, { error: "Not found." });
 }
-
 
 loadRegistry();
 
@@ -666,29 +628,23 @@ const server = http.createServer(async (req, res) => {
     return handleApi(req, res, url);
   }
 
-  return sendJson(res, 404, {
-    error: "Not found."
-  });
+  return sendJson(res, 404, { error: "Not found." });
 });
 
-
 server.listen(PORT, HOST, async () => {
-  console.log(
-    `Birthday Bot API listening on ${HOST}:${PORT}`
-  );
+  console.log(`Birthday Bot API listening on ${HOST}:${PORT}`);
 
   for (const account of accounts.values()) {
     try {
       await startAccount(account, false);
-    } catch (err) {
+    } catch (error) {
       console.error(
         `Restore failed (${account.accountCode}):`,
-        err.message
+        error.message
       );
     }
   }
 });
-
 
 function shutdown() {
   for (const timer of reconnectTimers.values()) {
@@ -702,7 +658,6 @@ function shutdown() {
   }
 
   server.close(() => process.exit(0));
-
   setTimeout(() => process.exit(0), 10000).unref();
 }
 
