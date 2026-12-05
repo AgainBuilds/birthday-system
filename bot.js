@@ -247,14 +247,12 @@ function tokenHash(token) {
     .digest("hex");
 }
 
-function accountOwnsToken(account, token) {
-  if (!account || !token) return false;
-
-  if (!/^[a-f0-9]{64}$/i.test(account.tokenHash || "")) {
+function hashMatches(savedHash, token) {
+  if (!token || !/^[a-f0-9]{64}$/i.test(savedHash || "")) {
     return false;
   }
 
-  const saved = Buffer.from(account.tokenHash, "hex");
+  const saved = Buffer.from(savedHash, "hex");
   const candidate = Buffer.from(tokenHash(token), "hex");
 
   return (
@@ -263,16 +261,38 @@ function accountOwnsToken(account, token) {
   );
 }
 
+function accountOwnsToken(account, token) {
+  return Boolean(account && hashMatches(account.tokenHash, token));
+}
+
+function accountOwnsPendingToken(account, token) {
+  return Boolean(account && hashMatches(account.pendingTokenHash, token));
+}
+
 function getAccountFromToken(token) {
   if (!token) return null;
 
   for (const account of accounts.values()) {
-    if (accountOwnsToken(account, token)) {
+    if (
+      accountOwnsToken(account, token) ||
+      accountOwnsPendingToken(account, token)
+    ) {
       return account;
     }
   }
 
   return null;
+}
+
+function activatePendingToken(account) {
+  if (!account || !account.pendingTokenHash) return;
+
+  account.tokenHash = account.pendingTokenHash;
+  delete account.pendingTokenHash;
+
+  saveRegistry();
+
+  console.log(`Browser session recovered for ${account.accountCode}.`);
 }
 
 function makeFormLink(accountCode) {
@@ -308,12 +328,29 @@ async function connectAccount(phone, suppliedToken) {
   );
 
   let token = suppliedToken;
+  let needsFreshSession = false;
 
   if (account) {
-    if (!accountOwnsToken(account, suppliedToken)) {
+    if (accountOwnsToken(account, suppliedToken)) {
+      // The original browser session owns this account.
+    } else if (accountOwnsPendingToken(account, suppliedToken)) {
+      // Continue an unfinished recovery using its temporary token.
+    } else if (!suppliedToken && !connected.has(account.accountCode)) {
+      // Create a temporary recovery token.
+      // The original token remains valid until WhatsApp connects.
+      token = crypto.randomBytes(32).toString("hex");
+      account.pendingTokenHash = tokenHash(token);
+
+      saveRegistry();
+      needsFreshSession = true;
+
+      console.log(
+        `Recovery pairing requested for ${account.accountCode}.`
+      );
+    } else {
       throw new Error(
         "This WhatsApp number already has an account. " +
-        "Use the browser where it was originally connected."
+        "Use its original browser session or start recovery while disconnected."
       );
     }
   } else {
@@ -334,7 +371,10 @@ async function connectAccount(phone, suppliedToken) {
   let pairingCode = null;
 
   if (!connected.has(account.accountCode)) {
-    const result = await startAccount(account, true);
+    const result = needsFreshSession
+      ? await resetAccountSession(account)
+      : await startAccount(account, true);
+
     pairingCode = result.pairingCode;
   }
 
@@ -396,11 +436,14 @@ async function startAccount(account, requestPairing = false) {
 
       if (connection === "open") {
         connected.add(code);
+
+        // Only now transfer browser access to the recovery session.
+        activatePendingToken(account);
+
         console.log(`WhatsApp connected: ${code}`);
       }
 
       if (connection === "close") {
-        // Ignore close events from a socket that has already been replaced.
         if (sockets.get(code) !== sock) return;
 
         connected.delete(code);
@@ -458,10 +501,6 @@ async function startAccount(account, requestPairing = false) {
   }
 }
 
-/*
- * Reset only WhatsApp authentication files for this account.
- * Account ID, token and accounts.json remain untouched.
- */
 async function resetAccountSession(account) {
   const code = account.accountCode;
   const sessionDir = path.join(AUTH_DIR, code);
@@ -476,7 +515,6 @@ async function resetAccountSession(account) {
   const oldSocket = sockets.get(code);
 
   if (oldSocket) {
-    // Remove before closing to prevent an old close event reconnecting.
     sockets.delete(code);
 
     try {
@@ -493,9 +531,7 @@ async function resetAccountSession(account) {
     force: true
   });
 
-  console.log(
-    `Reset WhatsApp authentication session for ${code}.`
-  );
+  console.log(`Reset WhatsApp authentication session for ${code}.`);
 
   return startAccount(account, true);
 }
@@ -656,6 +692,8 @@ async function handleApi(req, res, url) {
         ...result
       });
     } catch (error) {
+      console.error("Connection request failed:", error);
+
       return sendJson(res, 400, {
         error: error.message
       });
@@ -694,7 +732,6 @@ async function handleApi(req, res, url) {
         });
       }
 
-      // Wait for any account restoration currently in progress.
       if (starting.has(account.accountCode)) {
         await starting.get(account.accountCode).catch(() => {});
       }
@@ -705,7 +742,6 @@ async function handleApi(req, res, url) {
       let pairingCode = null;
 
       if (state?.creds?.registered) {
-        // Registered credentials but no live connection: reset and re-pair.
         const result = await resetAccountSession(account);
         pairingCode = result.pairingCode;
       } else if (sock && state) {
