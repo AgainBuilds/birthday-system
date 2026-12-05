@@ -25,6 +25,7 @@ function getElements() {
         "pairing-section",
         "pairing-code",
         "copy-code-button",
+        "new-code-button",
         "connection-status",
         "pairing-error",
         "success-section",
@@ -299,8 +300,6 @@ async function handleConnectionSubmit(event) {
             result.token
         );
 
-        showPairing(result.pairingCode);
-
         if (result.alreadyLinked) {
             const status = await checkConnectionStatus();
 
@@ -310,10 +309,58 @@ async function handleConnectionSubmit(event) {
             }
         }
 
+        showPairing(result.pairingCode);
         pollConnection();
+
     } catch (error) {
         setMessage(
             elements["connection-error"],
+            error.message
+        );
+    } finally {
+        setButtonLoading(button, false);
+    }
+}
+
+async function generateNewPairingCode() {
+    const button = elements["new-code-button"];
+
+    hide(elements["pairing-error"]);
+
+    try {
+        setButtonLoading(
+            button,
+            true,
+            "Generating new code..."
+        );
+
+        const token = localStorage.getItem(SESSION_KEY);
+
+        if (!token) {
+            throw new Error(
+                "Your saved session is missing. Please reconnect."
+            );
+        }
+
+        const result = await apiRequest(
+            "/api/new-pairing-code",
+            { token }
+        );
+
+        if (result.connected) {
+            showSuccess(result);
+            showToast("WhatsApp is already connected.");
+            return;
+        }
+
+        showPairing(result.pairingCode);
+        showToast("A fresh pairing code is ready.");
+
+        pollConnection();
+
+    } catch (error) {
+        setMessage(
+            elements["pairing-error"],
             error.message
         );
     } finally {
@@ -383,22 +430,50 @@ async function restoreSession() {
         if (elements["connection-status"]) {
             elements["connection-status"].textContent =
                 "Your account is saved. WhatsApp is currently " +
-                "reconnecting. Keep this page open.";
+                "reconnecting. You can request a fresh pairing code below.";
         }
 
+        show(elements["new-code-button"]);
         pollConnection();
+
     } catch (error) {
         console.error("Session restoration failed:", error);
 
-        localStorage.removeItem(SESSION_KEY);
+        if (
+            error.message.includes("Invalid connection session")
+        ) {
+            localStorage.removeItem(SESSION_KEY);
 
-        show(elements["connection-section"]);
+            show(elements["connection-section"]);
+
+            setMessage(
+                elements["connection-error"],
+                "This browser session is no longer valid. Please reconnect."
+            );
+
+            return;
+        }
+
+        // Keep the token when the server is temporarily unavailable.
+        hide(elements["connection-section"]);
+        show(elements["pairing-section"]);
+
+        if (elements["pairing-code"]) {
+            elements["pairing-code"].textContent =
+                "Code unavailable";
+        }
+
+        if (elements["connection-status"]) {
+            elements["connection-status"].textContent =
+                "Could not reach the server. Your saved account has not been erased. " +
+                "Try again or generate a fresh pairing code.";
+        }
+
+        show(elements["new-code-button"]);
 
         setMessage(
-            elements["connection-error"],
-            "Your saved browser session could not be restored. " +
-            "If this is an existing account, use the original " +
-            "browser session or contact the administrator."
+            elements["pairing-error"],
+            error.message
         );
     }
 }
@@ -417,6 +492,13 @@ function initialize() {
         elements["copy-code-button"].addEventListener(
             "click",
             copyPairingCode
+        );
+    }
+
+    if (elements["new-code-button"]) {
+        elements["new-code-button"].addEventListener(
+            "click",
+            generateNewPairingCode
         );
     }
 
