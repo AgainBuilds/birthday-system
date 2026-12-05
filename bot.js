@@ -400,6 +400,9 @@ async function startAccount(account, requestPairing = false) {
       }
 
       if (connection === "close") {
+        // Ignore close events from a socket that has already been replaced.
+        if (sockets.get(code) !== sock) return;
+
         connected.delete(code);
         pairingReady.delete(code);
 
@@ -453,6 +456,48 @@ async function startAccount(account, requestPairing = false) {
   } finally {
     starting.delete(code);
   }
+}
+
+/*
+ * Reset only WhatsApp authentication files for this account.
+ * Account ID, token and accounts.json remain untouched.
+ */
+async function resetAccountSession(account) {
+  const code = account.accountCode;
+  const sessionDir = path.join(AUTH_DIR, code);
+
+  const timer = reconnectTimers.get(code);
+
+  if (timer) {
+    clearTimeout(timer);
+    reconnectTimers.delete(code);
+  }
+
+  const oldSocket = sockets.get(code);
+
+  if (oldSocket) {
+    // Remove before closing to prevent an old close event reconnecting.
+    sockets.delete(code);
+
+    try {
+      oldSocket.end(undefined);
+    } catch {}
+  }
+
+  connected.delete(code);
+  pairingReady.delete(code);
+  authStates.delete(code);
+
+  fs.rmSync(sessionDir, {
+    recursive: true,
+    force: true
+  });
+
+  console.log(
+    `Reset WhatsApp authentication session for ${code}.`
+  );
+
+  return startAccount(account, true);
 }
 
 async function participantMatches(sock, participant, phone) {
@@ -649,12 +694,21 @@ async function handleApi(req, res, url) {
         });
       }
 
-      let pairingCode;
+      // Wait for any account restoration currently in progress.
+      if (starting.has(account.accountCode)) {
+        await starting.get(account.accountCode).catch(() => {});
+      }
 
       const sock = sockets.get(account.accountCode);
       const state = authStates.get(account.accountCode);
 
-      if (sock && state && !state.creds.registered) {
+      let pairingCode = null;
+
+      if (state?.creds?.registered) {
+        // Registered credentials but no live connection: reset and re-pair.
+        const result = await resetAccountSession(account);
+        pairingCode = result.pairingCode;
+      } else if (sock && state) {
         await waitForPairingReady(sock, account.accountCode);
         pairingCode = await sock.requestPairingCode(account.phone);
       } else if (!sock) {
@@ -664,7 +718,8 @@ async function handleApi(req, res, url) {
 
       if (!pairingCode) {
         return sendJson(res, 409, {
-          error: "WhatsApp is still restoring this account. Wait a few seconds and try again."
+          error:
+            "WhatsApp is still restoring this account. Wait a few seconds and try again."
         });
       }
 
@@ -675,6 +730,8 @@ async function handleApi(req, res, url) {
       });
 
     } catch (error) {
+      console.error("New pairing code failed:", error);
+
       return sendJson(res, 400, {
         error: error.message
       });
