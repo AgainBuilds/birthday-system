@@ -44,6 +44,7 @@ const ALLOWED_ORIGINS = (
 
 const accounts = new Map();
 const sockets = new Map();
+const authStates = new Map();
 const connected = new Set();
 const starting = new Map();
 const reconnectTimers = new Map();
@@ -230,11 +231,6 @@ function checkPairLimit(ip) {
   return true;
 }
 
-/*
- * A connector account gets one persistent browser token.
- * Reconnecting with that token does not invalidate it.
- * An existing account cannot be claimed using only its phone number.
- */
 async function connectAccount(phone, suppliedToken) {
   let account = [...accounts.values()].find(
     item => item.phone === phone
@@ -300,6 +296,8 @@ async function startAccount(account, requestPairing = false) {
     const { state, saveCreds } =
       await useMultiFileAuthState(sessionDir);
 
+    authStates.set(code, state);
+
     const sock = makeWASocket({
       auth: state,
       printQRInTerminal: false,
@@ -328,11 +326,13 @@ async function startAccount(account, requestPairing = false) {
 
         if (status === DisconnectReason.loggedOut) {
           sockets.delete(code);
+          authStates.delete(code);
           console.log(`${code} logged out. Re-link required.`);
           return;
         }
 
         sockets.delete(code);
+        authStates.delete(code);
 
         if (reconnectTimers.has(code)) {
           clearTimeout(reconnectTimers.get(code));
@@ -372,11 +372,6 @@ async function startAccount(account, requestPairing = false) {
   }
 }
 
-/*
- * WhatsApp may expose a participant as a normal phone JID,
- * a LID, or a participant object containing phoneNumber.
- * Try all available phone-bearing fields.
- */
 async function participantMatches(sock, participant, phone) {
   const candidates = [
     participant?.phoneNumber,
@@ -401,6 +396,7 @@ async function participantMatches(sock, participant, phone) {
 
       if (mapping?.getPNForLID) {
         const pn = await mapping.getPNForLID(lid);
+
         if (pn) {
           const digits = String(pn)
             .split("@")[0]
@@ -521,6 +517,7 @@ async function handleApi(req, res, url) {
     try {
       const body = await readBody(req);
       const phone = normalizePhone(body.phone);
+
       const result = await connectAccount(
         phone,
         String(body.token || "")
@@ -537,12 +534,77 @@ async function handleApi(req, res, url) {
     }
   }
 
+  // Generate a replacement pairing code for an existing account.
+  if (
+    req.method === "POST" &&
+    url.pathname === "/api/new-pairing-code"
+  ) {
+    try {
+      const body = await readBody(req);
+
+      const account = getAccountFromToken(
+        String(body.token || "")
+      );
+
+      if (!account) {
+        return sendJson(res, 401, {
+          error: "Invalid connection session."
+        });
+      }
+
+      if (connected.has(account.accountCode)) {
+        return sendJson(res, 200, {
+          ok: true,
+          connected: true,
+          accountCode: account.accountCode,
+          formUrl: makeFormLink(account.accountCode)
+        });
+      }
+
+      if (!checkPairLimit("renew:" + account.accountCode)) {
+        return sendJson(res, 429, {
+          error: "Too many code requests. Please try again later."
+        });
+      }
+
+      let pairingCode;
+
+      const sock = sockets.get(account.accountCode);
+      const state = authStates.get(account.accountCode);
+
+      if (sock && state && !state.creds.registered) {
+        pairingCode = await sock.requestPairingCode(account.phone);
+      } else if (!sock) {
+        const result = await startAccount(account, true);
+        pairingCode = result.pairingCode;
+      }
+
+      if (!pairingCode) {
+        return sendJson(res, 409, {
+          error: "WhatsApp is still restoring this account. Wait a few seconds and try again."
+        });
+      }
+
+      return sendJson(res, 200, {
+        ok: true,
+        connected: false,
+        pairingCode
+      });
+
+    } catch (error) {
+      return sendJson(res, 400, {
+        error: error.message
+      });
+    }
+  }
+
   if (
     req.method === "POST" &&
     url.pathname === "/api/connect-status"
   ) {
     try {
       const body = await readBody(req);
+
       const account = getAccountFromToken(
         String(body.token || "")
       );
@@ -566,6 +628,7 @@ async function handleApi(req, res, url) {
           makeFormLink(account.accountCode)
         )
       });
+
     } catch (error) {
       return sendJson(res, 400, {
         error: error.message
@@ -596,6 +659,7 @@ async function handleApi(req, res, url) {
 
       const result = await sendBirthday(code, body);
       return sendJson(res, 200, result);
+
     } catch (error) {
       return sendJson(res, 500, {
         error: error.message
