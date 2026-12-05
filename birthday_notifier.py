@@ -1,5 +1,6 @@
 
 import os
+import re
 import json
 import time
 import hashlib
@@ -7,7 +8,7 @@ import argparse
 import logging
 import requests
 
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 from zoneinfo import ZoneInfo
 
 from google.oauth2.service_account import Credentials
@@ -15,9 +16,9 @@ from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 
 
-# --------------------------------------------------
+# ==================================================
 # CONFIGURATION
-# --------------------------------------------------
+# ==================================================
 
 WAT = ZoneInfo("Africa/Lagos")
 
@@ -55,12 +56,14 @@ RETRY_SECONDS = int(
     os.getenv("RETRY_SECONDS", "300")
 )
 
-LOOP_SECONDS = int(os.getenv("LOOP_SECONDS", "60"))
+LOOP_SECONDS = int(
+    os.getenv("LOOP_SECONDS", "60")
+)
 
 
-# --------------------------------------------------
+# ==================================================
 # LOGGING
-# --------------------------------------------------
+# ==================================================
 
 logging.basicConfig(
     level=logging.INFO,
@@ -70,11 +73,12 @@ logging.basicConfig(
 logger = logging.getLogger("birthday-bot")
 
 
-# --------------------------------------------------
+# ==================================================
 # GOOGLE SHEETS
-# --------------------------------------------------
+# ==================================================
 
 def get_credentials():
+
     if not GOOGLE_SERVICE_ACCOUNT_JSON:
         raise RuntimeError(
             "GOOGLE_SERVICE_ACCOUNT_JSON is missing."
@@ -82,9 +86,10 @@ def get_credentials():
 
     try:
         info = json.loads(GOOGLE_SERVICE_ACCOUNT_JSON)
+
     except json.JSONDecodeError as exc:
         raise RuntimeError(
-            "Invalid service account JSON."
+            "Invalid Google service account JSON."
         ) from exc
 
     return Credentials.from_service_account_info(
@@ -96,6 +101,7 @@ def get_credentials():
 
 
 def get_sheets_service():
+
     credentials = get_credentials()
 
     return build(
@@ -107,8 +113,11 @@ def get_sheets_service():
 
 
 def read_responses():
+
     if not SPREADSHEET_ID:
-        raise RuntimeError("SPREADSHEET_ID is missing.")
+        raise RuntimeError(
+            "SPREADSHEET_ID is missing."
+        )
 
     service = get_sheets_service()
 
@@ -125,11 +134,12 @@ def read_responses():
     return result.get("values", [])
 
 
-# --------------------------------------------------
+# ==================================================
 # DATE HANDLING
-# --------------------------------------------------
+# ==================================================
 
 def parse_birthday(value):
+
     if value is None:
         return None
 
@@ -140,17 +150,16 @@ def parse_birthday(value):
 
     # Google Sheets date serial number
     try:
+
         serial = float(value)
 
         if 20000 <= serial <= 80000:
-            from datetime import timedelta
 
-            parsed = (
-                date(1899, 12, 30) +
-                timedelta(days=int(serial))
+            return (
+                date(1899, 12, 30)
+                + timedelta(days=int(serial))
             )
 
-            return parsed
     except ValueError:
         pass
 
@@ -166,11 +175,14 @@ def parse_birthday(value):
     ]
 
     for fmt in formats:
+
         try:
+
             return datetime.strptime(
                 value,
                 fmt
             ).date()
+
         except ValueError:
             continue
 
@@ -178,29 +190,32 @@ def parse_birthday(value):
 
 
 def is_birthday_today(birthday, today):
+
     if birthday is None:
         return False
 
+    # February 29 birthdays are celebrated on February 28
+    # in non-leap years.
     if (
-        birthday.month == 2 and
-        birthday.day == 29 and
-        today.month == 2 and
-        today.day == 28
+        birthday.month == 2
+        and birthday.day == 29
+        and today.month == 2
+        and today.day == 28
+        and today.year % 4 != 0
     ):
-        return today.year % 4 != 0
+        return True
 
     return (
-        birthday.month == today.month and
-        birthday.day == today.day
+        birthday.month == today.month
+        and birthday.day == today.day
     )
 
 
-# --------------------------------------------------
-# ACCOUNT ID AND ROW HANDLING
-# --------------------------------------------------
+# ==================================================
+# ACCOUNT ID VALIDATION
+# ==================================================
 
 def valid_account_code(value):
-    import re
 
     return bool(
         re.fullmatch(
@@ -211,12 +226,18 @@ def valid_account_code(value):
 
 
 def clean(value):
+
     return str(value or "").strip()
 
 
+# ==================================================
+# GOOGLE SHEETS ROW PROCESSING
+# ==================================================
+
 def get_row_data(row):
+
     """
-    Expected Google Sheets columns:
+    Expected spreadsheet columns:
 
     A = Timestamp
     B = Full Name
@@ -233,7 +254,9 @@ def get_row_data(row):
         row.append("")
 
     name = clean(row[1])
+
     phone = clean(row[2])
+
     birthday = parse_birthday(row[4])
 
     birthday_message = (
@@ -248,14 +271,16 @@ def get_row_data(row):
     if not phone:
         return None
 
-    if not birthday:
+    if birthday is None:
         return None
 
     if not valid_account_code(account_code):
+
         logger.warning(
             "Skipping %s: missing or invalid Account ID.",
             name
         )
+
         return None
 
     return {
@@ -267,17 +292,20 @@ def get_row_data(row):
     }
 
 
-# --------------------------------------------------
+# ==================================================
 # SENT MESSAGE TRACKING
-# --------------------------------------------------
+# ==================================================
 
 def load_sent_log():
+
     try:
+
         with open(
             SENT_LOG_FILE,
             "r",
             encoding="utf-8"
         ) as file:
+
             data = json.load(file)
 
             if isinstance(data, dict):
@@ -287,6 +315,7 @@ def load_sent_log():
         pass
 
     except json.JSONDecodeError:
+
         logger.error(
             "Sent log is corrupted. Starting a new log."
         )
@@ -295,6 +324,7 @@ def load_sent_log():
 
 
 def save_sent_log(data):
+
     directory = os.path.dirname(SENT_LOG_FILE)
 
     if directory:
@@ -307,6 +337,7 @@ def save_sent_log(data):
         "w",
         encoding="utf-8"
     ) as file:
+
         json.dump(
             data,
             file,
@@ -320,12 +351,13 @@ def save_sent_log(data):
 
 
 def make_sent_key(item, today):
+
     raw = (
-        item["account_code"] +
-        "|" +
-        item["phone"] +
-        "|" +
-        today.isoformat()
+        item["account_code"]
+        + "|"
+        + item["phone"]
+        + "|"
+        + today.isoformat()
     )
 
     return hashlib.sha256(
@@ -333,13 +365,16 @@ def make_sent_key(item, today):
     ).hexdigest()
 
 
-# --------------------------------------------------
+# ==================================================
 # SEND BIRTHDAY
-# --------------------------------------------------
+# ==================================================
 
 def send_birthday(item):
+
     if not BOT_API_TOKEN:
-        raise RuntimeError("BOT_API_TOKEN is missing.")
+        raise RuntimeError(
+            "BOT_API_TOKEN is missing."
+        )
 
     payload = {
         "account_code": item["account_code"],
@@ -360,10 +395,12 @@ def send_birthday(item):
 
     try:
         result = response.json()
+
     except ValueError:
         result = {}
 
     if not response.ok or not result.get("ok"):
+
         raise RuntimeError(
             result.get(
                 "error",
@@ -374,12 +411,14 @@ def send_birthday(item):
     return result
 
 
-# --------------------------------------------------
+# ==================================================
 # DAILY BIRTHDAY SCAN
-# --------------------------------------------------
+# ==================================================
 
 def process_birthdays(dry_run=False):
+
     now = datetime.now(WAT)
+
     today = now.date()
 
     logger.info(
@@ -390,7 +429,11 @@ def process_birthdays(dry_run=False):
     rows = read_responses()
 
     if not rows:
-        logger.info("No spreadsheet responses found.")
+
+        logger.info(
+            "No spreadsheet responses found."
+        )
+
         return
 
     # First row contains headers.
@@ -403,9 +446,11 @@ def process_birthdays(dry_run=False):
     failed = 0
 
     for row in responses:
+
         item = get_row_data(row)
 
         if not item:
+
             skipped += 1
             continue
 
@@ -415,22 +460,35 @@ def process_birthdays(dry_run=False):
         ):
             continue
 
-        key = make_sent_key(item, today)
+        key = make_sent_key(
+            item,
+            today
+        )
 
         if key in sent_log:
+
+            logger.info(
+                "Already processed: %s | %s",
+                item["name"],
+                item["account_code"]
+            )
+
             continue
 
         if dry_run:
+
             logger.info(
-                "[DRY RUN] Birthday: %s | %s | %s",
+                "[DRY RUN] Birthday: %s | Phone: %s | Account: %s",
                 item["name"],
                 item["phone"],
                 item["account_code"]
             )
+
             processed += 1
             continue
 
         try:
+
             result = send_birthday(item)
 
             sent_log[key] = {
@@ -457,6 +515,7 @@ def process_birthdays(dry_run=False):
             )
 
         except Exception as exc:
+
             failed += 1
 
             logger.exception(
@@ -475,42 +534,62 @@ def process_birthdays(dry_run=False):
     )
 
 
-# --------------------------------------------------
+# ==================================================
 # SCHEDULER
-# --------------------------------------------------
+# ==================================================
 
 def run_scheduler():
-    logger.info("Birthday Bot notifier started.")
+
+    logger.info(
+        "Birthday Bot notifier started."
+    )
+
+    logger.info(
+        "Sending hour: %02d:00 WAT",
+        SEND_HOUR
+    )
+
+    logger.info(
+        "Scan interval: %s seconds",
+        CHECK_INTERVAL
+    )
 
     last_scan = None
 
     while True:
+
         try:
+
             now = datetime.now(WAT)
-            today = now.date()
 
             scan_due = (
-                last_scan is None or
-                (
-                    now.hour >= SEND_HOUR and
-                    (
-                        now.timestamp() - last_scan
-                        >= CHECK_INTERVAL
-                    )
+                now.hour >= SEND_HOUR
+                and (
+                    last_scan is None
+                    or now.timestamp() - last_scan >= CHECK_INTERVAL
                 )
             )
 
             if scan_due:
+
+                logger.info(
+                    "Scheduled birthday scan started at %s",
+                    now.isoformat()
+                )
+
                 process_birthdays()
-                last_scan = now.timestamp()
+
+                last_scan = datetime.now(WAT).timestamp()
 
         except HttpError as exc:
+
             logger.exception(
                 "Google Sheets API error: %s",
                 exc
             )
 
         except Exception as exc:
+
             logger.exception(
                 "Notifier error: %s",
                 exc
@@ -519,28 +598,36 @@ def run_scheduler():
         time.sleep(LOOP_SECONDS)
 
 
-# --------------------------------------------------
-# ENTRY POINT
-# --------------------------------------------------
+# ==================================================
+# COMMAND LINE
+# ==================================================
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
+
+    parser = argparse.ArgumentParser(
+        description="WhatsApp Birthday Bot notifier"
+    )
 
     parser.add_argument(
         "--once",
-        action="store_true"
+        action="store_true",
+        help="Run one birthday scan and exit."
     )
 
     parser.add_argument(
         "--dry-run",
-        action="store_true"
+        action="store_true",
+        help="Scan without sending messages."
     )
 
     args = parser.parse_args()
 
     if args.once:
+
         process_birthdays(
             dry_run=args.dry_run
         )
+
     else:
+
         run_scheduler()
