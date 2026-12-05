@@ -1,138 +1,85 @@
 
-# Birthday Appreciation System
+# Birthday Bot
 
-A public website for collecting birthday appreciation messages.
+A multi-account WhatsApp birthday notification system.
 
-Visitors verify their WhatsApp number before accessing the form. Submissions are saved to Google Sheets.
+## How it works
 
-## Visitor journey
+1. A visitor opens the public website.
+2. They enter their own WhatsApp number.
+3. The system generates a permanent Account ID.
+4. WhatsApp provides a pairing code.
+5. The visitor connects their WhatsApp account.
+6. The website provides an account-specific Google Form link.
+7. Birthday submissions are stored in Google Sheets.
+8. The notifier reads the Account ID and processes the correct WhatsApp account.
+9. The celebrant receives a birthday message.
+10. The bot checks that connector's WhatsApp groups and announces the birthday where the celebrant is a member.
 
-1. Visitor enters their WhatsApp number.
-2. The connected WhatsApp sender sends a six-digit verification code.
-3. Visitor enters the code.
-4. The birthday form becomes available.
-5. The form is saved to Google Sheets.
+## Google Form columns
 
-There is no public admin dashboard, admin login, or QR connection page.
+A: Timestamp
+B: Full Name
+C: WhatsApp Number (Celebrant)
+D: Message
+E: Date of Birth
+F: Account ID
 
-## Project files
+The Account ID question must be added to the form.
 
-- `bot.js` — WhatsApp connection, OTP API, Google Sheets integration and notifier endpoint.
-- `public/index.html` — public website.
-- `public/app.js` — frontend functionality.
-- `public/styles.css` — website styling.
-- `birthday_notifier.py` — existing birthday notifier.
-- `requirements.txt` — existing Python dependencies.
+## Google Form configuration
 
-## Install and run
+1. Add a required Short answer question named Account ID.
+2. Generate a prefilled link using a temporary value.
+3. Find the entry.xxxxx parameter for Account ID.
+4. Configure GOOGLE_FORM_ACCOUNT_ENTRY in Railway.
 
-```bash
-npm install
-npm start
-```
+## Railway deployment
 
-The server listens on the port supplied by the hosting provider.
+Build using Dockerfile.
 
-## WhatsApp pairing
+Mount a persistent Railway Volume at:
 
-Set `WHATSAPP_PAIRING_NUMBER` to the sender's WhatsApp number in international format, without the plus sign.
-
-Example:
-
-```text
-2348012345678
-```
-
-When the server starts for the first time, it prints a pairing code in the hosting logs.
-
-On the sender's phone:
-
-1. Open WhatsApp.
-2. Go to Linked Devices.
-3. Select Link a Device.
-4. Select Link with phone number instead.
-5. Enter the pairing code displayed in the server logs.
-
-The account session is saved in `AUTH_DIR`. Use persistent storage on your hosting provider to preserve the connection after restarts and deployments.
-
-Visitors do not connect the sender account. They only enter their own numbers to receive verification codes.
-
-## Render environment variables
+/data
 
 Configure:
 
-| Variable | Purpose |
-|---|---|
-| `WHATSAPP_PAIRING_NUMBER` | Sender's WhatsApp number |
-| `AUTH_DIR` | Persistent WhatsApp session directory |
-| `BOT_API_TOKEN` | Secret protecting the notifier endpoint |
-| `GOOGLE_SERVICE_ACCOUNT_JSON` | Google service-account JSON |
-| `GOOGLE_SHEET_ID` | Existing spreadsheet ID |
-| `GOOGLE_SHEET_RANGE` | Sheet tab and columns to append to |
-| `PORT` | Hosting provider's port |
+AUTH_DIR=/data/auth_info
+SENT_LOG_FILE=/data/sent_log.json
 
-## Google Sheets
+Never delete the volume after users connect their accounts.
 
-The form appends five columns:
+## Google credentials
 
-| Column | Value |
-|---|---|
-| A | Submission timestamp |
-| B | Name |
-| C | Verified WhatsApp number |
-| D | Appreciation message |
-| E | Birthday |
+Enable Google Sheets API.
 
-Set `GOOGLE_SHEET_RANGE` to the correct tab in your existing spreadsheet, for example:
+Share the spreadsheet with the service account email.
 
-```text
-Sheet1!A:E
-```
+Set GOOGLE_SERVICE_ACCOUNT_JSON to the complete service account JSON.
 
-Share the spreadsheet with the service account's `client_email` and give it Editor access.
+Never commit credentials to GitHub.
 
-## Existing birthday notifier
+## Account storage
 
-The protected `POST /send` endpoint remains available for `birthday_notifier.py`.
+/data/auth_info/accounts.json
 
-It expects:
+/data/auth_info/BB-XXXXXXXX/
 
-```json
-{
-  "name": "Example Name",
-  "phone": "2348012345678",
-  "messages": [
-    {
-      "text": "Happy birthday!",
-      "from": "A friend"
-    }
-  ]
-}
-```
-
-Send the request with:
-
-```http
-Authorization: Bearer YOUR_BOT_API_TOKEN
-Content-Type: application/json
-```
-
-The endpoint sends the private birthday message and attempts announcements in groups where the celebrant is a member.
-
-## Security
-
-- Never commit `.env`, Google credentials, or `auth_info/`.
-- Do not share the WhatsApp session directory.
-- OTP codes expire after five minutes.
-- Visitors have five attempts to enter the correct code.
-- A number can request a new code after the resend cooldown.
-- Verification sessions expire after 30 minutes.
-- OTP and verification sessions are stored in memory and are cleared when the server restarts.
+Each account has its own WhatsApp session.
 
 ## Health check
 
-```text
 GET /api/health
-```
 
-Returns whether the server is running and whether WhatsApp is connected.
+## Important distinction
+
+Connector number:
+The number entered on the website.
+
+Celebrant number:
+The number entered in the Google Form.
+
+Account ID:
+Identifies which connector's WhatsApp account must process the birthday.
+
+Existing submissions without Account IDs are skipped.
