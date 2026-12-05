@@ -1,14 +1,17 @@
 
 {
   "name": "birthday-system",
-  "version": "2.0.0",
-  "description": "WhatsApp birthday appreciation system with phone verification and Google Sheets",
+  "version": "3.0.0",
+  "description": "Multi-account WhatsApp birthday bot",
   "main": "bot.js",
   "scripts": {
-    "start": "node bot.js"
+    "start": "bash start.sh",
+    "start:web": "node bot.js",
+    "start:notifier": "python birthday_notifier.py",
+    "check:notifier": "python birthday_notifier.py --once --dry-run"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=20"
   },
   "dependencies": {
     "@whiskeysockets/baileys": "6.7.24",
