@@ -1,0 +1,426 @@
+
+"use strict";
+
+const API_BASE = String(
+    window.BIRTHDAY_BOT_API || ""
+).replace(/\/+$/, "");
+
+const SESSION_KEY = "birthday_bot_session_token";
+
+const POLL_INTERVAL = 3000;
+const MAX_POLLS = 200;
+
+let polling = false;
+let currentPairingCode = "";
+
+const elements = {};
+
+function getElements() {
+    const ids = [
+        "connection-form",
+        "phone-number",
+        "connect-button",
+        "connection-section",
+        "connection-error",
+        "pairing-section",
+        "pairing-code",
+        "copy-code-button",
+        "connection-status",
+        "pairing-error",
+        "success-section",
+        "account-code",
+        "form-link",
+        "form-warning",
+        "toast"
+    ];
+
+    for (const id of ids) {
+        elements[id] = document.getElementById(id);
+    }
+}
+
+function show(element) {
+    if (element) element.classList.remove("hidden");
+}
+
+function hide(element) {
+    if (element) element.classList.add("hidden");
+}
+
+function setMessage(element, message) {
+    if (!element) return;
+
+    element.textContent = message;
+    show(element);
+}
+
+function showToast(message) {
+    const toast = elements.toast;
+
+    if (!toast) return;
+
+    toast.textContent = message;
+    show(toast);
+
+    window.setTimeout(() => {
+        hide(toast);
+    }, 2500);
+}
+
+function setButtonLoading(button, loading, text) {
+    if (!button) return;
+
+    button.disabled = loading;
+
+    if (loading) {
+        button.dataset.originalText = button.textContent;
+        button.textContent = text || "Please wait...";
+    } else if (button.dataset.originalText) {
+        button.textContent = button.dataset.originalText;
+        delete button.dataset.originalText;
+    }
+}
+
+function normalizePhone(value) {
+    let digits = String(value || "").replace(/\D/g, "");
+
+    if (digits.startsWith("234") && digits.length === 13) {
+        return digits;
+    }
+
+    if (digits.startsWith("0") && digits.length === 11) {
+        return "234" + digits.slice(1);
+    }
+
+    if (digits.length === 10) {
+        return "234" + digits;
+    }
+
+    throw new Error(
+        "Enter a valid Nigerian WhatsApp number."
+    );
+}
+
+async function apiRequest(endpoint, payload = {}) {
+    if (!API_BASE || API_BASE.includes("REPLACE-WITH")) {
+        throw new Error(
+            "The Birthday Bot API address has not been configured."
+        );
+    }
+
+    let response;
+
+    try {
+        response = await fetch(
+            `${API_BASE}${endpoint}`,
+            {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json"
+                },
+                body: JSON.stringify(payload)
+            }
+        );
+    } catch {
+        throw new Error(
+            "Could not reach the Birthday Bot server. Please try again."
+        );
+    }
+
+    let result;
+
+    try {
+        result = await response.json();
+    } catch {
+        throw new Error(
+            "The server returned an invalid response."
+        );
+    }
+
+    if (!response.ok || !result.ok) {
+        throw new Error(
+            result.error || "Something went wrong."
+        );
+    }
+
+    return result;
+}
+
+function showPairing(pairingCode) {
+    currentPairingCode = String(pairingCode || "");
+
+    if (elements["pairing-code"]) {
+        elements["pairing-code"].textContent =
+            currentPairingCode || "Waiting...";
+    }
+
+    show(elements["pairing-section"]);
+    hide(elements["connection-section"]);
+
+    if (elements["connection-status"]) {
+        elements["connection-status"].textContent =
+            currentPairingCode
+                ? "Enter this code in WhatsApp to link your account."
+                : "Waiting for WhatsApp to finish connecting...";
+    }
+}
+
+function showSuccess(data) {
+    hide(elements["connection-section"]);
+    hide(elements["pairing-section"]);
+    show(elements["success-section"]);
+
+    if (elements["account-code"]) {
+        elements["account-code"].textContent =
+            data.accountCode || "Unavailable";
+    }
+
+    const link = data.formUrl || "";
+
+    if (link && elements["form-link"]) {
+        elements["form-link"].href = link;
+        show(elements["form-link"]);
+        hide(elements["form-warning"]);
+    } else {
+        if (elements["form-link"]) {
+            elements["form-link"].removeAttribute("href");
+            elements["form-link"].classList.add("hidden");
+        }
+
+        show(elements["form-warning"]);
+    }
+}
+
+async function checkConnectionStatus() {
+    const token = localStorage.getItem(SESSION_KEY);
+
+    if (!token) {
+        return null;
+    }
+
+    return apiRequest(
+        "/api/connect-status",
+        { token }
+    );
+}
+
+async function pollConnection() {
+    if (polling) return;
+
+    polling = true;
+
+    try {
+        for (let attempt = 0; attempt < MAX_POLLS; attempt++) {
+            await new Promise(resolve => {
+                window.setTimeout(resolve, POLL_INTERVAL);
+            });
+
+            let status;
+
+            try {
+                status = await checkConnectionStatus();
+            } catch (error) {
+                if (
+                    error.message.includes("Invalid connection session")
+                ) {
+                    localStorage.removeItem(SESSION_KEY);
+                    throw error;
+                }
+
+                if (elements["connection-status"]) {
+                    elements["connection-status"].textContent =
+                        "Still waiting for the server. Retrying...";
+                }
+
+                continue;
+            }
+
+            if (status && status.connected) {
+                showSuccess(status);
+                showToast("WhatsApp connected successfully!");
+                return;
+            }
+        }
+
+        if (elements["connection-status"]) {
+            elements["connection-status"].textContent =
+                "Connection is taking longer than expected. " +
+                "Keep this page open and check WhatsApp.";
+        }
+    } catch (error) {
+        setMessage(elements["pairing-error"], error.message);
+    } finally {
+        polling = false;
+    }
+}
+
+async function handleConnectionSubmit(event) {
+    event.preventDefault();
+
+    hide(elements["connection-error"]);
+    hide(elements["pairing-error"]);
+
+    const button = elements["connect-button"];
+
+    try {
+        if (!elements["phone-number"]) {
+            throw new Error("Phone number input is unavailable.");
+        }
+
+        const phone = normalizePhone(
+            elements["phone-number"].value
+        );
+
+        const token =
+            localStorage.getItem(SESSION_KEY) || "";
+
+        setButtonLoading(
+            button,
+            true,
+            "Preparing WhatsApp connection..."
+        );
+
+        const result = await apiRequest(
+            "/api/connect",
+            {
+                phone,
+                token
+            }
+        );
+
+        if (!result.token) {
+            throw new Error(
+                "The server did not return a connection token."
+            );
+        }
+
+        localStorage.setItem(
+            SESSION_KEY,
+            result.token
+        );
+
+        showPairing(result.pairingCode);
+
+        if (result.alreadyLinked) {
+            const status = await checkConnectionStatus();
+
+            if (status && status.connected) {
+                showSuccess(status);
+                return;
+            }
+        }
+
+        pollConnection();
+    } catch (error) {
+        setMessage(
+            elements["connection-error"],
+            error.message
+        );
+    } finally {
+        setButtonLoading(button, false);
+    }
+}
+
+async function copyPairingCode() {
+    if (!currentPairingCode) {
+        showToast("No pairing code is available yet.");
+        return;
+    }
+
+    try {
+        await navigator.clipboard.writeText(
+            currentPairingCode
+        );
+
+        showToast("Pairing code copied!");
+    } catch {
+        const temporary = document.createElement("textarea");
+
+        temporary.value = currentPairingCode;
+        temporary.style.position = "fixed";
+        temporary.style.opacity = "0";
+
+        document.body.appendChild(temporary);
+        temporary.select();
+
+        const copied = document.execCommand("copy");
+
+        temporary.remove();
+
+        showToast(
+            copied
+                ? "Pairing code copied!"
+                : "Unable to copy. Please copy it manually."
+        );
+    }
+}
+
+async function restoreSession() {
+    const token = localStorage.getItem(SESSION_KEY);
+
+    if (!token) return;
+
+    hide(elements["connection-error"]);
+
+    try {
+        const status = await checkConnectionStatus();
+
+        if (!status) return;
+
+        if (status.connected) {
+            showSuccess(status);
+            return;
+        }
+
+        hide(elements["connection-section"]);
+        show(elements["pairing-section"]);
+
+        if (elements["pairing-code"]) {
+            elements["pairing-code"].textContent =
+                "Reconnect pending";
+        }
+
+        if (elements["connection-status"]) {
+            elements["connection-status"].textContent =
+                "Your account is saved. WhatsApp is currently " +
+                "reconnecting. Keep this page open.";
+        }
+
+        pollConnection();
+    } catch (error) {
+        console.error("Session restoration failed:", error);
+
+        localStorage.removeItem(SESSION_KEY);
+
+        show(elements["connection-section"]);
+
+        setMessage(
+            elements["connection-error"],
+            "Your saved browser session could not be restored. " +
+            "If this is an existing account, use the original " +
+            "browser session or contact the administrator."
+        );
+    }
+}
+
+function initialize() {
+    getElements();
+
+    if (elements["connection-form"]) {
+        elements["connection-form"].addEventListener(
+            "submit",
+            handleConnectionSubmit
+        );
+    }
+
+    if (elements["copy-code-button"]) {
+        elements["copy-code-button"].addEventListener(
+            "click",
+            copyPairingCode
+        );
+    }
+
+    restoreSession();
+}
+
+document.addEventListener("DOMContentLoaded", initialize);
