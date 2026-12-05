@@ -12,8 +12,6 @@
   --cream: #fffdf8;
   --muted: #72766e;
   --border: #e9e3d6;
-  --success: #28713b;
-  --error: #b42318;
 }
 
 html {
@@ -23,6 +21,7 @@ html {
 body {
   margin: 0;
   min-height: 100vh;
+
   background:
     radial-gradient(
       circle at top right,
@@ -35,6 +34,7 @@ body {
       #1d4638 55%,
       #796344
     );
+
   background-attachment: fixed;
   color: #20251f;
   font-family: Arial, Helvetica, sans-serif;
@@ -45,8 +45,6 @@ body {
   margin: 0 auto;
   padding: 45px 0 35px;
 }
-
-/* Header */
 
 .header {
   margin-bottom: 30px;
@@ -75,9 +73,8 @@ h1 {
   line-height: 1.7;
 }
 
-/* Main card */
-
 .card {
+  margin-bottom: 18px;
   padding: 26px;
   background: var(--cream);
   border: 1px solid rgba(228, 201, 143, 0.5);
@@ -107,8 +104,6 @@ h1 {
   line-height: 1.7;
 }
 
-/* Form fields */
-
 label {
   display: block;
   margin: 19px 0 8px;
@@ -117,8 +112,7 @@ label {
   font-weight: bold;
 }
 
-input,
-textarea {
+input {
   display: block;
   width: 100%;
   padding: 14px;
@@ -129,37 +123,16 @@ textarea {
   font-family: inherit;
   font-size: 15px;
   outline: none;
-  transition:
-    border-color 0.2s,
-    box-shadow 0.2s;
 }
 
-input:focus,
-textarea:focus {
+input:focus {
   border-color: var(--gold);
   box-shadow: 0 0 0 3px rgba(177, 138, 76, 0.12);
 }
 
-input::placeholder,
-textarea::placeholder {
-  color: #a1a39b;
-}
-
-textarea {
-  min-height: 150px;
-  resize: vertical;
-  line-height: 1.6;
-}
-
-.hint {
-  margin: 7px 0 0;
-  color: #92948c;
-  font-size: 12px;
-}
-
-/* Buttons */
-
-button {
+button,
+.primary-link {
+  display: block;
   width: 100%;
   margin-top: 20px;
   padding: 15px;
@@ -173,41 +146,15 @@ button {
   color: #fff;
   font-size: 14px;
   font-weight: bold;
+  text-align: center;
+  text-decoration: none;
   cursor: pointer;
-  transition:
-    transform 0.2s,
-    opacity 0.2s,
-    box-shadow 0.2s;
-}
-
-button:hover:not(:disabled) {
-  transform: translateY(-1px);
-  box-shadow: 0 7px 18px rgba(23, 59, 48, 0.18);
-}
-
-button:active:not(:disabled) {
-  transform: translateY(0);
 }
 
 button:disabled {
   opacity: 0.6;
   cursor: wait;
 }
-
-.text-button {
-  margin-top: 12px;
-  padding: 9px;
-  border: 0;
-  background: transparent;
-  color: var(--green-light);
-}
-
-.text-button:hover:not(:disabled) {
-  background: transparent;
-  box-shadow: none;
-}
-
-/* WhatsApp pairing */
 
 #pairingArea {
   margin-top: 24px;
@@ -253,7 +200,9 @@ button:disabled {
   color: #98743c;
 }
 
-/* Status messages */
+.form-help {
+  margin-top: 15px;
+}
 
 #status {
   min-height: 22px;
@@ -272,13 +221,9 @@ button:disabled {
   color: #ffd2cc;
 }
 
-/* Visibility */
-
 .hidden {
   display: none !important;
 }
-
-/* Footer */
 
 footer {
   margin-top: 40px;
@@ -286,8 +231,6 @@ footer {
   font-size: 12px;
   text-align: center;
 }
-
-/* Mobile */
 
 @media (max-width: 480px) {
   .container {
