@@ -3,7 +3,12 @@ node_modules/
 .env
 .env.*
 !.env.example
+
 auth_info/
+data/
+
 keys.json
 __pycache__/
 *.pyc
+
+sent_log.json
