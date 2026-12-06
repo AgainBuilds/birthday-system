@@ -1,3 +1,4 @@
+
 "use strict";
 
 const API_BASE = String(
@@ -213,7 +214,7 @@ function showPairing(pairingCode) {
     if (elements["connection-status"]) {
         elements["connection-status"].textContent =
             currentPairingCode
-                ? "Enter this code in WhatsApp to link your account."
+                ? "Enter this code in WhatsApp to link your account. If no notification appears on your phone, open WhatsApp > Settings > Linked Devices > Link a Device > \"Link with phone number\" and type it there."
                 : "Waiting for WhatsApp to finish connecting...";
     }
 }
