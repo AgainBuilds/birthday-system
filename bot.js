@@ -216,15 +216,30 @@ function loadRegistry() {
     throw new Error("Invalid account registry.");
   }
 
+  let registryChanged = false;
+
   for (const item of data) {
     if (
       item &&
       /^BB-[A-F0-9]{8}$/.test(item.accountCode || "") &&
       item.phone
     ) {
+      // Remove legacy browser ownership and stale recovery locks.
+      if ("tokenHash" in item) {
+        delete item.tokenHash;
+        registryChanged = true;
+      }
+
+      if ("pendingTokenHash" in item) {
+        delete item.pendingTokenHash;
+        registryChanged = true;
+      }
+
       accounts.set(item.accountCode, item);
     }
   }
+
+  if (registryChanged) saveRegistry();
 
   console.log(`Restored ${accounts.size} WhatsApp account(s).`);
 }
@@ -241,59 +256,16 @@ function makeAccountCode() {
   return code;
 }
 
-function tokenHash(token) {
-  return crypto
-    .createHash("sha256")
-    .update(token)
-    .digest("hex");
-}
+function getAccountFromCode(value, phone) {
+  const code = String(value || "").trim().toUpperCase();
 
-function hashMatches(savedHash, token) {
-  if (!token || !/^[a-f0-9]{64}$/i.test(savedHash || "")) {
-    return false;
-  }
+  if (!/^BB-[A-F0-9]{8}$/.test(code)) return null;
 
-  const saved = Buffer.from(savedHash, "hex");
-  const candidate = Buffer.from(tokenHash(token), "hex");
+  const account = accounts.get(code) || null;
 
-  return (
-    saved.length === candidate.length &&
-    crypto.timingSafeEqual(saved, candidate)
-  );
-}
+  if (!account || account.phone !== phone) return null;
 
-function accountOwnsToken(account, token) {
-  return Boolean(account && hashMatches(account.tokenHash, token));
-}
-
-function accountOwnsPendingToken(account, token) {
-  return Boolean(account && hashMatches(account.pendingTokenHash, token));
-}
-
-function getAccountFromToken(token) {
-  if (!token) return null;
-
-  for (const account of accounts.values()) {
-    if (
-      accountOwnsToken(account, token) ||
-      accountOwnsPendingToken(account, token)
-    ) {
-      return account;
-    }
-  }
-
-  return null;
-}
-
-function activatePendingToken(account) {
-  if (!account || !account.pendingTokenHash) return;
-
-  account.tokenHash = account.pendingTokenHash;
-  delete account.pendingTokenHash;
-
-  saveRegistry();
-
-  console.log(`Browser session recovered for ${account.accountCode}.`);
+  return account;
 }
 
 function makeFormLink(accountCode) {
@@ -327,75 +299,47 @@ function checkPairLimit(ip) {
   return true;
 }
 
-async function connectAccount(phone, suppliedToken) {
+// Create or retrieve an account using its connector WhatsApp number.
+// No browser token or browser ownership is involved.
+async function connectAccount(phone) {
   let account = [...accounts.values()].find(
     item => item.phone === phone
   );
 
-  let token = suppliedToken;
-  let needsFreshSession = false;
-
-  if (account) {
-    if (accountOwnsToken(account, suppliedToken)) {
-      // The original browser session owns this account.
-    } else if (accountOwnsPendingToken(account, suppliedToken)) {
-      // Continue an unfinished recovery using its temporary token.
-    } else if (
-      !suppliedToken &&
-      account.pendingTokenHash
-    ) {
-      throw new Error(
-        "A recovery is already in progress for this account. " +
-        "Return to the browser session that started it."
-      );
-    } else if (!suppliedToken && !connected.has(account.accountCode)) {
-      // Create a temporary recovery token.
-      // The original token remains valid until WhatsApp connects.
-      token = crypto.randomBytes(32).toString("hex");
-      account.pendingTokenHash = tokenHash(token);
-
-      saveRegistry();
-      needsFreshSession = true;
-
-      console.log(
-        `Recovery pairing requested for ${account.accountCode}.`
-      );
-    } else {
-      throw new Error(
-        "This WhatsApp number already has an account. " +
-        "Use its original browser session or start recovery while disconnected."
-      );
-    }
-  } else {
+  if (!account) {
     account = {
       accountCode: makeAccountCode(),
       phone,
-      tokenHash: "",
       createdAt: new Date().toISOString()
     };
-
-    token = crypto.randomBytes(32).toString("hex");
-    account.tokenHash = tokenHash(token);
 
     accounts.set(account.accountCode, account);
     saveRegistry();
   }
 
+  const code = account.accountCode;
   let pairingCode = null;
 
-  if (!connected.has(account.accountCode)) {
-    const result = needsFreshSession
-      ? await resetAccountSession(account)
-      : await startAccount(account, true);
+  if (!connected.has(code)) {
+    const result = await startAccount(account, true);
+    pairingCode = result.pairingCode || null;
 
-    pairingCode = result.pairingCode;
+    // If an unregistered socket was already restoring, reuse it.
+    if (!pairingCode && !connected.has(code)) {
+      const sock = sockets.get(code);
+      const state = authStates.get(code);
+
+      if (sock && state && !state.creds.registered) {
+        await waitForPairingReady(sock, code);
+        pairingCode = await sock.requestPairingCode(account.phone);
+      }
+    }
   }
 
   return {
-    token,
-    accountCode: account.accountCode,
+    accountCode: code,
     pairingCode,
-    alreadyLinked: connected.has(account.accountCode)
+    alreadyLinked: connected.has(code)
   };
 }
 
@@ -449,10 +393,6 @@ async function startAccount(account, requestPairing = false) {
 
       if (connection === "open") {
         connected.add(code);
-
-        // Only now transfer browser access to the recovery session.
-        activatePendingToken(account);
-
         console.log(`WhatsApp connected: ${code}`);
       }
 
@@ -469,7 +409,13 @@ async function startAccount(account, requestPairing = false) {
           sockets.delete(code);
           authStates.delete(code);
           pairingReady.delete(code);
-          console.log(`${code} logged out. Re-link required.`);
+
+          fs.rmSync(path.join(AUTH_DIR, code), {
+            recursive: true,
+            force: true
+          });
+
+          console.log(`${code} logged out. Fresh pairing required.`);
           return;
         }
 
@@ -514,6 +460,8 @@ async function startAccount(account, requestPairing = false) {
   }
 }
 
+// Explicitly reset only one account's WhatsApp session when
+// the user requests a fresh pairing code.
 async function resetAccountSession(account) {
   const code = account.accountCode;
 
@@ -712,10 +660,7 @@ async function handleApi(req, res, url) {
       const body = await readBody(req);
       const phone = normalizePhone(body.phone);
 
-      const result = await connectAccount(
-        phone,
-        String(body.token || "")
-      );
+      const result = await connectAccount(phone);
 
       return sendJson(res, 200, {
         ok: true,
@@ -730,20 +675,19 @@ async function handleApi(req, res, url) {
     }
   }
 
+  // Generate a fresh pairing code using Account ID + connector phone.
   if (
     req.method === "POST" &&
     url.pathname === "/api/new-pairing-code"
   ) {
     try {
       const body = await readBody(req);
-
-      const account = getAccountFromToken(
-        String(body.token || "")
-      );
+      const phone = normalizePhone(body.phone);
+      const account = getAccountFromCode(body.accountCode, phone);
 
       if (!account) {
-        return sendJson(res, 401, {
-          error: "Invalid connection session."
+        return sendJson(res, 404, {
+          error: "Account not found for that Account ID and WhatsApp number."
         });
       }
 
@@ -768,56 +712,52 @@ async function handleApi(req, res, url) {
 
       const sock = sockets.get(account.accountCode);
       const state = authStates.get(account.accountCode);
-
       let pairingCode = null;
 
       if (state?.creds?.registered) {
+        // Explicit fresh-code request: reset only this account's
+        // old WhatsApp authentication session.
         const result = await resetAccountSession(account);
-        pairingCode = result.pairingCode;
+        pairingCode = result.pairingCode || null;
       } else if (sock && state) {
         await waitForPairingReady(sock, account.accountCode);
         pairingCode = await sock.requestPairingCode(account.phone);
-      } else if (!sock) {
+      } else {
         const result = await startAccount(account, true);
-        pairingCode = result.pairingCode;
+        pairingCode = result.pairingCode || null;
       }
 
       if (!pairingCode) {
         return sendJson(res, 409, {
-          error:
-            "WhatsApp is still restoring this account. Wait a few seconds and try again."
+          error: "WhatsApp is still restoring this account. Wait a few seconds and try again."
         });
       }
 
       return sendJson(res, 200, {
         ok: true,
         connected: false,
+        accountCode: account.accountCode,
         pairingCode
       });
-
     } catch (error) {
       console.error("New pairing code failed:", error);
-
-      return sendJson(res, 400, {
-        error: error.message
-      });
+      return sendJson(res, 400, { error: error.message });
     }
   }
 
+  // Connection status is retrieved without browser ownership.
   if (
     req.method === "POST" &&
     url.pathname === "/api/connect-status"
   ) {
     try {
       const body = await readBody(req);
-
-      const account = getAccountFromToken(
-        String(body.token || "")
-      );
+      const phone = normalizePhone(body.phone);
+      const account = getAccountFromCode(body.accountCode, phone);
 
       if (!account) {
-        return sendJson(res, 401, {
-          error: "Invalid connection session."
+        return sendJson(res, 404, {
+          error: "Account not found for that Account ID and WhatsApp number."
         });
       }
 
@@ -830,15 +770,10 @@ async function handleApi(req, res, url) {
         formUrl: isConnected
           ? makeFormLink(account.accountCode)
           : null,
-        formConfigured: Boolean(
-          makeFormLink(account.accountCode)
-        )
+        formConfigured: Boolean(makeFormLink(account.accountCode))
       });
-
     } catch (error) {
-      return sendJson(res, 400, {
-        error: error.message
-      });
+      return sendJson(res, 400, { error: error.message });
     }
   }
 
