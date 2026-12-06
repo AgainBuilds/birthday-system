@@ -1,3 +1,4 @@
+
 "use strict";
 
 const http = require("http");
@@ -9,6 +10,7 @@ const pino = require("pino");
 let makeWASocket;
 let useMultiFileAuthState;
 let DisconnectReason;
+let Browsers;
 let baileysLoadPromise = null;
 
 async function loadBaileys() {
@@ -20,11 +22,13 @@ async function loadBaileys() {
         makeWASocket = module.default;
         useMultiFileAuthState = module.useMultiFileAuthState;
         DisconnectReason = module.DisconnectReason;
+        Browsers = module.Browsers;
 
         if (
           typeof makeWASocket !== "function" ||
           typeof useMultiFileAuthState !== "function" ||
-          !DisconnectReason
+          !DisconnectReason ||
+          !Browsers
         ) {
           throw new Error("Baileys loaded, but required exports are missing.");
         }
@@ -389,6 +393,11 @@ async function startAccount(account, requestPairing = false) {
 
     const sock = makeWASocket({
       auth: state,
+      // A well-formed "Name (OS)" browser identity is REQUIRED for
+      // WhatsApp to push the "Link a device" notification to the
+      // phone when a pairing code is requested. Missing or
+      // malformed browser values silently skip that notification.
+      browser: Browsers.macOS("Chrome"),
       printQRInTerminal: false,
       logger: pino({ level: "silent" }),
       markOnlineOnConnect: false,
