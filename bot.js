@@ -94,6 +94,43 @@ const lastPairRequest = new Map();
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
+// Accounts that just issued a pairing code. Once such an account's
+// socket opens, a real message must be delivered to the owner before
+// the account counts as connected (see verifyConnection).
+const confirmPending = new Set();
+
+async function verifyConnection(account) {
+  const code = account.accountCode;
+  const sock = sockets.get(code);
+  const text =
+    "✅ Birthday Bot is connected!\n\n" +
+    "This confirmation message proves the connection can actually " +
+    "deliver to your WhatsApp. You will receive birthday reminders here.";
+
+  if (!sock) return;
+
+  // Retry: a socket can be "open" while the network path is not yet
+  // usable, so a failed delivery is retried before giving up.
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      await sock.sendMessage(`${account.phone}@s.whatsapp.net`, { text });
+      console.log(`${code} connection verified: confirmation message delivered.`);
+      return;
+    } catch (error) {
+      console.error(
+        `${code} confirmation attempt ${attempt}/3 failed: ${error.message}`
+      );
+      if (attempt < 3) await sleep(3000);
+    }
+  }
+
+  // Delivery kept failing: do NOT report this account as connected.
+  connected.delete(code);
+  console.error(
+    `${code} could not be verified (no confirmation message delivered). Marked as not connected.`
+  );
+}
+
 // Pairing readiness is tracked PER SOCKET, never globally, so a
 // superseded or closed socket can never be used to request a code.
 function isSocketCurrent(code, sock) {
@@ -434,6 +471,14 @@ async function startAccount(account, requestPairing = false) {
         pairingExpired.delete(code);
         lastPairRequest.delete(code);
         console.log(`WhatsApp connected: ${code}`);
+
+        // A pairing code was issued for this account: verify the
+        // connection with a real message before trusting it.
+        if (confirmPending.delete(code)) {
+          verifyConnection(account).catch(error => {
+            console.error(`${code} verification crashed:`, error.message);
+          });
+        }
       }
 
       if (connection === "close") {
@@ -544,7 +589,11 @@ async function requestPairingCodeOnce(account, sock) {
   lastPairRequest.set(code, now);
 
   try {
-    return await sock.requestPairingCode(account.phone);
+    const pairingCode = await sock.requestPairingCode(account.phone);
+    // Mark that the next successful connection must prove itself with
+    // a real confirmation message before counting as connected.
+    confirmPending.add(code);
+    return pairingCode;
   } catch (error) {
     lastPairRequest.delete(code);
     throw new Error(
