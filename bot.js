@@ -1,4 +1,3 @@
-
 "use strict";
 
 const http = require("http");
@@ -60,6 +59,13 @@ const MAX_BODY_SIZE = 32 * 1024;
 const PAIR_LIMIT = Number(process.env.PAIRING_LIMIT_PER_HOUR || 5);
 const PAIR_WINDOW_MS = 60 * 60 * 1000;
 
+// Minimum delay between pairing-code requests for the SAME account.
+// Prevents hammering WhatsApp when a client retries quickly.
+const PAIR_REQUEST_COOLDOWN_MS = 90 * 1000;
+
+// How long to wait for a socket to reach a pairing-capable state.
+const PAIRING_READY_TIMEOUT_MS = 20000;
+
 const ALLOWED_ORIGINS = (
   process.env.FRONTEND_ORIGINS ||
   "https://againbuilds.github.io"
@@ -72,16 +78,26 @@ const accounts = new Map();
 const sockets = new Map();
 const authStates = new Map();
 const connected = new Set();
-const pairingReady = new Set();
 const starting = new Map();
 const reconnectTimers = new Map();
 const pairAttempts = new Map();
-const recoveryLocks = new Map();
+const resetLocks = new Map();
+const lastPairRequest = new Map();
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-function waitForPairingReady(sock, accountCode, timeoutMs = 20000) {
-  if (pairingReady.has(accountCode)) return Promise.resolve();
+// Pairing readiness is tracked PER SOCKET, never globally, so a
+// superseded or closed socket can never be used to request a code.
+function isSocketCurrent(code, sock) {
+  return sockets.get(code) === sock && !sock.__closed;
+}
+
+function isSocketPairReady(code, sock) {
+  return isSocketCurrent(code, sock) && sock.__pairReady === true;
+}
+
+function waitForPairingReady(sock, accountCode) {
+  if (isSocketPairReady(accountCode, sock)) return Promise.resolve();
 
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -94,15 +110,24 @@ function waitForPairingReady(sock, accountCode, timeoutMs = 20000) {
     };
 
     const onUpdate = update => {
+      // Events from a socket that has since been replaced or closed
+      // must never resolve a pairing wait.
+      if (!isSocketCurrent(accountCode, sock)) {
+        cleanup();
+        reject(new Error("This connection attempt was replaced. Please try again."));
+        return;
+      }
+
       if (
         update.connection === "connecting" ||
         Boolean(update.qr) ||
         update.connection === "open"
       ) {
-        pairingReady.add(accountCode);
+        sock.__pairReady = true;
         cleanup();
         resolve();
       } else if (update.connection === "close") {
+        sock.__closed = true;
         cleanup();
         reject(
           update.lastDisconnect?.error ||
@@ -118,7 +143,7 @@ function waitForPairingReady(sock, accountCode, timeoutMs = 20000) {
           "WhatsApp did not become ready for pairing within 20 seconds. Please try again."
         )
       );
-    }, timeoutMs);
+    }, PAIRING_READY_TIMEOUT_MS);
 
     sock.ev.on("connection.update", onUpdate);
   });
@@ -224,7 +249,7 @@ function loadRegistry() {
       /^BB-[A-F0-9]{8}$/.test(item.accountCode || "") &&
       item.phone
     ) {
-      // Remove legacy browser ownership and stale recovery locks.
+      // Remove legacy browser ownership fields if any remain.
       if ("tokenHash" in item) {
         delete item.tokenHash;
         registryChanged = true;
@@ -300,7 +325,8 @@ function checkPairLimit(ip) {
 }
 
 // Create or retrieve an account using its connector WhatsApp number.
-// No browser token or browser ownership is involved.
+// Ownership is fully server-side: Account ID + phone number.
+// No browser token or browser session is involved.
 async function connectAccount(phone) {
   let account = [...accounts.values()].find(
     item => item.phone === phone
@@ -318,28 +344,21 @@ async function connectAccount(phone) {
   }
 
   const code = account.accountCode;
-  let pairingCode = null;
 
-  if (!connected.has(code)) {
-    const result = await startAccount(account, true);
-    pairingCode = result.pairingCode || null;
-
-    // If an unregistered socket was already restoring, reuse it.
-    if (!pairingCode && !connected.has(code)) {
-      const sock = sockets.get(code);
-      const state = authStates.get(code);
-
-      if (sock && state && !state.creds.registered) {
-        await waitForPairingReady(sock, code);
-        pairingCode = await sock.requestPairingCode(account.phone);
-      }
-    }
+  if (connected.has(code)) {
+    return {
+      accountCode: code,
+      pairingCode: null,
+      alreadyLinked: true
+    };
   }
+
+  const pairingCode = await requestPairingCodeForAccount(account);
 
   return {
     accountCode: code,
     pairingCode,
-    alreadyLinked: connected.has(code)
+    alreadyLinked: false
   };
 }
 
@@ -383,32 +402,35 @@ async function startAccount(account, requestPairing = false) {
     sock.ev.on("connection.update", update => {
       const { connection, lastDisconnect } = update;
 
+      // Ignore every event from a socket that has been replaced.
+      if (!isSocketCurrent(code, sock)) return;
+
       if (
-        connection === "connecting" ||
+        update.connection === "connecting" ||
         Boolean(update.qr) ||
-        connection === "open"
+        update.connection === "open"
       ) {
-        pairingReady.add(code);
+        sock.__pairReady = true;
       }
 
       if (connection === "open") {
         connected.add(code);
+        lastPairRequest.delete(code);
         console.log(`WhatsApp connected: ${code}`);
       }
 
       if (connection === "close") {
-        if (sockets.get(code) !== sock) return;
-
+        sock.__closed = true;
         connected.delete(code);
-        pairingReady.delete(code);
 
         const status =
           lastDisconnect?.error?.output?.statusCode;
 
         if (status === DisconnectReason.loggedOut) {
+          // Genuine logout: the credentials are invalid on
+          // WhatsApp's side, so the session must be reset.
           sockets.delete(code);
           authStates.delete(code);
-          pairingReady.delete(code);
 
           fs.rmSync(path.join(AUTH_DIR, code), {
             recursive: true,
@@ -419,8 +441,24 @@ async function startAccount(account, requestPairing = false) {
           return;
         }
 
+        // Recoverable close (Connection Closed, 428, timed out,
+        // restart required, etc.): discard the failed socket but
+        // PRESERVE the stored authentication data. If the account
+        // was already registered, reconnect with the same creds.
+        // If it was never paired, do NOT loop reconnections (that
+        // triggers WhatsApp rate limits); wait for the user.
         sockets.delete(code);
         authStates.delete(code);
+        sock.__pairReady = false;
+
+        const wasRegistered = Boolean(state.creds?.registered);
+
+        if (!wasRegistered) {
+          console.log(
+            `${code} connection closed before pairing (status ${status}). Waiting for user to request a pairing code.`
+          );
+          return;
+        }
 
         if (reconnectTimers.has(code)) {
           clearTimeout(reconnectTimers.get(code));
@@ -442,7 +480,7 @@ async function startAccount(account, requestPairing = false) {
 
     if (!state.creds.registered && requestPairing) {
       await waitForPairingReady(sock, code);
-      pairingCode = await sock.requestPairingCode(account.phone);
+      pairingCode = await requestPairingCodeOnce(account, sock);
     }
 
     return {
@@ -456,17 +494,108 @@ async function startAccount(account, requestPairing = false) {
   try {
     return await task;
   } finally {
-    starting.delete(code);
+    if (starting.get(code) === task) {
+      starting.delete(code);
+    }
   }
 }
 
+// Request a pairing code at most once per cooldown window per
+// account, and only from the socket that is currently active.
+async function requestPairingCodeOnce(account, sock) {
+  const code = account.accountCode;
+  const now = Date.now();
+  const previous = lastPairRequest.get(code) || 0;
+
+  if (now - previous < PAIR_REQUEST_COOLDOWN_MS) {
+    const waitMs = PAIR_REQUEST_COOLDOWN_MS - (now - previous);
+
+    throw new Error(
+      `A pairing code was requested recently. Please wait ${Math.ceil(waitMs / 1000)} seconds and try again.`
+    );
+  }
+
+  if (!isSocketCurrent(code, sock)) {
+    throw new Error(
+      "WhatsApp is reconnecting. Wait a few seconds and try again."
+    );
+  }
+
+  lastPairRequest.set(code, now);
+
+  try {
+    return await sock.requestPairingCode(account.phone);
+  } catch (error) {
+    lastPairRequest.delete(code);
+    throw new Error(
+      "WhatsApp refused the pairing code request: " +
+      (error.message || "unknown error")
+    );
+  }
+}
+
+// Serialized per account: ensures a socket exists, waits for it to
+// reach a pairing-capable state, and requests the code exactly once.
+// Concurrent callers for the same account share one in-flight task.
+const pairTasks = new Map();
+
+function requestPairingCodeForAccount(account) {
+  const code = account.accountCode;
+
+  if (pairTasks.has(code)) {
+    return pairTasks.get(code);
+  }
+
+  const task = (async () => {
+    if (connected.has(code)) return null;
+
+    // Make sure a live socket exists for this account.
+    await startAccount(account, false);
+
+    const sock = sockets.get(code);
+
+    if (!sock) {
+      throw new Error(
+        "WhatsApp is still connecting. Wait a few seconds and try again."
+      );
+    }
+
+    const state = authStates.get(code);
+
+    if (state?.creds?.registered) {
+      // Credentials exist but the account shows as not connected.
+      // The automatic reconnect path owns this state; ask the
+      // caller to retry rather than issuing a fresh code.
+      throw new Error(
+        "WhatsApp is reconnecting your account with its saved session. Wait a few seconds and try again."
+      );
+    }
+
+    await waitForPairingReady(sock, code);
+
+    return await requestPairingCodeOnce(account, sock);
+  })();
+
+  pairTasks.set(code, task);
+
+  const finalize = () => {
+    if (pairTasks.get(code) === task) {
+      pairTasks.delete(code);
+    }
+  };
+
+  task.then(finalize, finalize);
+
+  return task;
+}
+
 // Explicitly reset only one account's WhatsApp session when
-// the user requests a fresh pairing code.
+// the user requests a fresh pairing code. Serialized per account.
 async function resetAccountSession(account) {
   const code = account.accountCode;
 
-  if (recoveryLocks.has(code)) {
-    return recoveryLocks.get(code);
+  if (resetLocks.has(code)) {
+    return resetLocks.get(code);
   }
 
   const task = (async () => {
@@ -483,6 +612,7 @@ async function resetAccountSession(account) {
 
     if (oldSocket) {
       sockets.delete(code);
+      oldSocket.__closed = true;
 
       try {
         oldSocket.end(undefined);
@@ -490,8 +620,8 @@ async function resetAccountSession(account) {
     }
 
     connected.delete(code);
-    pairingReady.delete(code);
     authStates.delete(code);
+    lastPairRequest.delete(code);
 
     fs.rmSync(sessionDir, {
       recursive: true,
@@ -503,13 +633,13 @@ async function resetAccountSession(account) {
     return startAccount(account, true);
   })();
 
-  recoveryLocks.set(code, task);
+  resetLocks.set(code, task);
 
   try {
     return await task;
   } finally {
-    if (recoveryLocks.get(code) === task) {
-      recoveryLocks.delete(code);
+    if (resetLocks.get(code) === task) {
+      resetLocks.delete(code);
     }
   }
 }
@@ -706,11 +836,6 @@ async function handleApi(req, res, url) {
         });
       }
 
-      if (starting.has(account.accountCode)) {
-        await starting.get(account.accountCode).catch(() => {});
-      }
-
-      const sock = sockets.get(account.accountCode);
       const state = authStates.get(account.accountCode);
       let pairingCode = null;
 
@@ -719,17 +844,14 @@ async function handleApi(req, res, url) {
         // old WhatsApp authentication session.
         const result = await resetAccountSession(account);
         pairingCode = result.pairingCode || null;
-      } else if (sock && state) {
-        await waitForPairingReady(sock, account.accountCode);
-        pairingCode = await sock.requestPairingCode(account.phone);
       } else {
-        const result = await startAccount(account, true);
-        pairingCode = result.pairingCode || null;
+        pairingCode =
+          (await requestPairingCodeForAccount(account)) || null;
       }
 
       if (!pairingCode) {
         return sendJson(res, 409, {
-          error: "WhatsApp is still restoring this account. Wait a few seconds and try again."
+          error: "WhatsApp is still connecting this account. Wait a few seconds and try again."
         });
       }
 
@@ -865,6 +987,8 @@ function shutdown() {
   }
 
   for (const sock of sockets.values()) {
+    sock.__closed = true;
+
     try {
       sock.end(undefined);
     } catch {}
