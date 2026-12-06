@@ -24,17 +24,46 @@ WAT = ZoneInfo("Africa/Lagos")
 
 SPREADSHEET_ID = os.getenv("SPREADSHEET_ID", "")
 
+# Backward compatible with the existing Railway variable.
 SHEET_RANGE = os.getenv(
     "GOOGLE_SHEET_READ_RANGE",
-    "'Form Responses 1'!A:F"
+    "'Form Responses 1'!A:Z"
 )
+
+
+def configured_sheet_ranges():
+    """
+    Read both response tabs by default.
+    GOOGLE_SHEET_READ_RANGES can override this with semicolon-separated
+    ranges if the spreadsheet uses different tab names.
+    """
+    explicit = os.getenv("GOOGLE_SHEET_READ_RANGES", "").strip()
+
+    if explicit:
+        return [
+            value.strip()
+            for value in explicit.split(";")
+            if value.strip()
+        ]
+
+    tab = SHEET_RANGE.split("!", 1)[0].strip()
+    ranges = [f"{tab}!A:Z"]
+
+    normalized_tab = tab.strip("'").strip('"')
+
+    if normalized_tab != "Form Responses 2":
+        ranges.append("'Form Responses 2'!A:Z")
+
+    return ranges
+
+
+SHEET_RANGES = configured_sheet_ranges()
 
 GOOGLE_SERVICE_ACCOUNT_JSON = os.getenv(
     "GOOGLE_SERVICE_ACCOUNT_JSON",
     ""
 )
 
-# Railway injects PORT. Use it for the internal API connection.
 API_PORT = os.getenv("PORT", "3000")
 
 BOT_URL = os.getenv(
@@ -127,14 +156,35 @@ def read_responses():
     result = (
         service.spreadsheets()
         .values()
-        .get(
+        .batchGet(
             spreadsheetId=SPREADSHEET_ID,
-            range=SHEET_RANGE
+            ranges=SHEET_RANGES
         )
         .execute()
     )
 
-    return result.get("values", [])
+    response_tabs = []
+
+    for index, value_range in enumerate(
+        result.get("valueRanges", [])
+    ):
+        rows = value_range.get("values", [])
+
+        tab_range = value_range.get(
+            "range",
+            SHEET_RANGES[index]
+        )
+
+        tab_name = (
+            tab_range
+            .split("!", 1)[0]
+            .strip("'")
+            .strip('"')
+        )
+
+        response_tabs.append((tab_name, rows))
+
+    return response_tabs
 
 
 # ==================================================
@@ -151,13 +201,11 @@ def parse_birthday(value):
     if not value:
         return None
 
-    # Google Sheets date serial number
+    # Google Sheets date serial number.
     try:
-
         serial = float(value)
 
         if 20000 <= serial <= 80000:
-
             return (
                 date(1899, 12, 30)
                 + timedelta(days=int(serial))
@@ -178,9 +226,7 @@ def parse_birthday(value):
     ]
 
     for fmt in formats:
-
         try:
-
             return datetime.strptime(
                 value,
                 fmt
@@ -229,56 +275,183 @@ def valid_account_code(value):
 
 
 def clean(value):
-
     return str(value or "").strip()
+
+
+# ==================================================
+# HEADER-BASED COLUMN DETECTION
+# ==================================================
+
+def normalize_header(value):
+
+    return re.sub(
+        r"[^a-z0-9]+",
+        " ",
+        clean(value).lower()
+    ).strip()
+
+
+def find_column(headers, possible_names):
+
+    normalized_headers = [
+        normalize_header(value)
+        for value in headers
+    ]
+
+    for name in possible_names:
+
+        normalized_name = normalize_header(name)
+
+        if normalized_name in normalized_headers:
+            return normalized_headers.index(
+                normalized_name
+            )
+
+    return None
 
 
 # ==================================================
 # GOOGLE SHEETS ROW PROCESSING
 # ==================================================
 
-def get_row_data(row):
+def get_row_data(
+    headers,
+    row,
+    sheet_name="unknown",
+    row_number="?"
+):
 
     """
-    Actual spreadsheet columns:
+    Current supported structure:
 
     A = Timestamp
     B = Full Name
     C = WhatsApp Number
-    D = Date of Birth
-    E = Birthday Message
+    D = Message
+    E = Date of Birth
     F = Account ID
+
+    Also supports a separate Birthday Message column
+    when one exists.
+
+    Columns are located using their headers, not fixed positions.
     """
 
-    row = list(row)
+    row = list(row or [])
 
-    while len(row) < 6:
-        row.append("")
+    def cell(index):
 
-    name = clean(row[1])
-    phone = clean(row[2])
-    birthday = parse_birthday(row[3])
-    birthday_message = clean(row[4])
-    account_code = clean(row[5]).upper()
+        if index is None or index >= len(row):
+            return ""
 
-    if not name:
+        return clean(row[index])
+
+    name_col = find_column(
+        headers,
+        ["Full Name", "Name"]
+    )
+
+    phone_col = find_column(
+        headers,
+        [
+            "WhatsApp Number",
+            "Whatsapp Number",
+            "Phone Number"
+        ]
+    )
+
+    birthday_col = find_column(
+        headers,
+        [
+            "Date of Birth",
+            "Birthday",
+            "Birth Date"
+        ]
+    )
+
+    account_col = find_column(
+        headers,
+        [
+            "Account ID",
+            "Account Code"
+        ]
+    )
+
+    # Prefer the dedicated birthday message field.
+    # Fall back to Message for the current six-column form.
+    message_col = find_column(
+        headers,
+        [
+            "Birthday Message",
+            "Message"
+        ]
+    )
+
+    missing = [
+        label
+        for label, index in (
+            ("Full Name", name_col),
+            ("WhatsApp Number", phone_col),
+            ("Date of Birth", birthday_col),
+            ("Account ID", account_col)
+        )
+        if index is None
+    ]
+
+    if missing:
+
+        logger.error(
+            "Cannot read %s row %s: missing headers %s. "
+            "Available headers: %s",
+            sheet_name,
+            row_number,
+            ", ".join(missing),
+            headers
+        )
+
         return None
 
-    if not phone:
+    name = cell(name_col)
+    phone = cell(phone_col)
+
+    raw_birthday = cell(birthday_col)
+    birthday = parse_birthday(raw_birthday)
+
+    birthday_message = cell(message_col)
+
+    raw_account = cell(account_col)
+    account_code = raw_account.upper()
+
+    if not name or not phone:
+
+        logger.warning(
+            "Skipping %s row %s: missing name or phone.",
+            sheet_name,
+            row_number
+        )
+
         return None
 
     if birthday is None:
+
         logger.warning(
-            "Skipping %s: invalid or missing date of birth.",
-            name
+            "Skipping %s row %s (%s): invalid date of birth: %r",
+            sheet_name,
+            row_number,
+            name,
+            raw_birthday
         )
+
         return None
 
     if not valid_account_code(account_code):
 
         logger.warning(
-            "Skipping %s: missing or invalid Account ID.",
-            name
+            "Skipping %s row %s (%s): invalid Account ID: %r",
+            sheet_name,
+            row_number,
+            name,
+            raw_account
         )
 
         return None
@@ -288,7 +461,9 @@ def get_row_data(row):
         "phone": phone,
         "birthday": birthday,
         "birthday_message": birthday_message,
-        "account_code": account_code
+        "account_code": account_code,
+        "source_sheet": sheet_name,
+        "source_row": row_number
     }
 
 
@@ -331,7 +506,10 @@ def save_sent_log(data):
     directory = os.path.dirname(SENT_LOG_FILE)
 
     if directory:
-        os.makedirs(directory, exist_ok=True)
+        os.makedirs(
+            directory,
+            exist_ok=True
+        )
 
     temporary = SENT_LOG_FILE + ".tmp"
 
@@ -428,9 +606,14 @@ def process_birthdays(dry_run=False):
         today.isoformat()
     )
 
-    rows = read_responses()
+    logger.info(
+        "Reading spreadsheet tabs: %s",
+        ", ".join(SHEET_RANGES)
+    )
 
-    if not rows:
+    response_tabs = read_responses()
+
+    if not response_tabs:
 
         logger.info(
             "No spreadsheet responses found."
@@ -438,98 +621,165 @@ def process_birthdays(dry_run=False):
 
         return
 
-    # First row contains headers.
-    responses = rows[1:]
-
     sent_log = load_sent_log()
 
     processed = 0
     skipped = 0
     failed = 0
+    birthday_matches = 0
 
-    for row in responses:
+    # Prevent duplicate submissions across both response tabs.
+    seen_keys_this_scan = set()
 
-        item = get_row_data(row)
+    for sheet_name, rows in response_tabs:
 
-        if not item:
+        if not rows:
 
-            skipped += 1
+            logger.info(
+                "Sheet %s is empty.",
+                sheet_name
+            )
+
             continue
 
-        if not is_birthday_today(
-            item["birthday"],
-            today
-        ):
-            continue
+        headers = rows[0]
+        data_rows = rows[1:]
 
-        key = make_sent_key(
-            item,
-            today
+        logger.info(
+            "Sheet %s contains %s response row(s).",
+            sheet_name,
+            len(data_rows)
         )
 
-        if key in sent_log:
+        logger.info(
+            "Headers in %s: %s",
+            sheet_name,
+            headers
+        )
 
-            logger.info(
-                "Already processed: %s | %s",
-                item["name"],
-                item["account_code"]
+        for row_number, row in enumerate(
+            data_rows,
+            start=2
+        ):
+
+            item = get_row_data(
+                headers,
+                row,
+                sheet_name,
+                row_number
             )
 
-            continue
+            if not item:
 
-        if dry_run:
+                skipped += 1
+                continue
 
-            logger.info(
-                "[DRY RUN] Birthday: %s | Phone: %s | Account: %s",
-                item["name"],
-                item["phone"],
-                item["account_code"]
-            )
+            if not is_birthday_today(
+                item["birthday"],
+                today
+            ):
+                continue
 
-            processed += 1
-            continue
-
-        try:
-
-            result = send_birthday(item)
-
-            sent_log[key] = {
-                "name": item["name"],
-                "phone": item["phone"],
-                "account_code": item["account_code"],
-                "date": today.isoformat(),
-                "sent_at": now.isoformat(),
-                "announcements": result.get(
-                    "announcements",
-                    0
-                )
-            }
-
-            save_sent_log(sent_log)
-
-            processed += 1
+            birthday_matches += 1
 
             logger.info(
-                "Birthday sent: %s | Account: %s | Groups: %s",
+                "BIRTHDAY MATCH | Name: %s | DOB: %s | "
+                "Account: %s | Sheet: %s | Row: %s",
                 item["name"],
+                item["birthday"].isoformat(),
                 item["account_code"],
-                result.get("announcements", 0)
+                sheet_name,
+                row_number
             )
 
-        except Exception as exc:
-
-            failed += 1
-
-            logger.exception(
-                "Failed to send birthday for %s: %s",
-                item["name"],
-                exc
+            key = make_sent_key(
+                item,
+                today
             )
 
-            time.sleep(RETRY_SECONDS)
+            if key in seen_keys_this_scan:
+
+                logger.info(
+                    "Duplicate entry ignored: %s | Account: %s",
+                    item["name"],
+                    item["account_code"]
+                )
+
+                continue
+
+            seen_keys_this_scan.add(key)
+
+            if key in sent_log:
+
+                logger.info(
+                    "Already processed today: %s | Account: %s",
+                    item["name"],
+                    item["account_code"]
+                )
+
+                continue
+
+            if dry_run:
+
+                logger.info(
+                    "[DRY RUN] Would send birthday: %s | "
+                    "Phone: %s | Account: %s",
+                    item["name"],
+                    item["phone"],
+                    item["account_code"]
+                )
+
+                processed += 1
+                continue
+
+            try:
+
+                result = send_birthday(item)
+
+                sent_log[key] = {
+                    "name": item["name"],
+                    "phone": item["phone"],
+                    "account_code": item["account_code"],
+                    "date": today.isoformat(),
+                    "sent_at": now.isoformat(),
+                    "source_sheet": sheet_name,
+                    "source_row": row_number,
+                    "announcements": result.get(
+                        "announcements",
+                        0
+                    )
+                }
+
+                save_sent_log(sent_log)
+
+                processed += 1
+
+                logger.info(
+                    "Birthday sent: %s | Account: %s | Groups: %s",
+                    item["name"],
+                    item["account_code"],
+                    result.get("announcements", 0)
+                )
+
+            except Exception as exc:
+
+                failed += 1
+
+                logger.exception(
+                    "Failed to send birthday for %s "
+                    "(%s row %s): %s",
+                    item["name"],
+                    sheet_name,
+                    row_number,
+                    exc
+                )
+
+                time.sleep(RETRY_SECONDS)
 
     logger.info(
-        "Scan complete | Processed: %s | Skipped: %s | Failed: %s",
+        "SCAN COMPLETE | Birthday matches: %s | "
+        "Processed: %s | Skipped rows: %s | Failed: %s",
+        birthday_matches,
         processed,
         skipped,
         failed
@@ -557,8 +807,8 @@ def run_scheduler():
     )
 
     logger.info(
-        "Google Sheet range: %s",
-        SHEET_RANGE
+        "Google Sheet ranges: %s",
+        ", ".join(SHEET_RANGES)
     )
 
     logger.info(
