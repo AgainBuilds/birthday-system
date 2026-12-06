@@ -24,40 +24,10 @@ WAT = ZoneInfo("Africa/Lagos")
 
 SPREADSHEET_ID = os.getenv("SPREADSHEET_ID", "")
 
-# Backward compatible with the existing Railway variable.
 SHEET_RANGE = os.getenv(
     "GOOGLE_SHEET_READ_RANGE",
     "'Form Responses 1'!A:Z"
 )
-
-
-def configured_sheet_ranges():
-    """
-    Read both response tabs by default.
-    GOOGLE_SHEET_READ_RANGES can override this with semicolon-separated
-    ranges if the spreadsheet uses different tab names.
-    """
-    explicit = os.getenv("GOOGLE_SHEET_READ_RANGES", "").strip()
-
-    if explicit:
-        return [
-            value.strip()
-            for value in explicit.split(";")
-            if value.strip()
-        ]
-
-    tab = SHEET_RANGE.split("!", 1)[0].strip()
-    ranges = [f"{tab}!A:Z"]
-
-    normalized_tab = tab.strip("'").strip('"')
-
-    if normalized_tab != "Form Responses 2":
-        ranges.append("'Form Responses 2'!A:Z")
-
-    return ranges
-
-
-SHEET_RANGES = configured_sheet_ranges()
 
 GOOGLE_SERVICE_ACCOUNT_JSON = os.getenv(
     "GOOGLE_SERVICE_ACCOUNT_JSON",
@@ -106,7 +76,7 @@ logger = logging.getLogger("birthday-bot")
 
 
 # ==================================================
-# GOOGLE SHEETS
+# GOOGLE SHEETS AUTHENTICATION
 # ==================================================
 
 def get_credentials():
@@ -144,6 +114,10 @@ def get_sheets_service():
     )
 
 
+# ==================================================
+# DISCOVER AND READ RESPONSE TABS
+# ==================================================
+
 def read_responses():
 
     if not SPREADSHEET_ID:
@@ -153,12 +127,88 @@ def read_responses():
 
     service = get_sheets_service()
 
+    # Explicit ranges can still be supplied through Railway.
+    explicit_ranges = os.getenv(
+        "GOOGLE_SHEET_READ_RANGES",
+        ""
+    ).strip()
+
+    if explicit_ranges:
+
+        ranges = [
+            value.strip()
+            for value in explicit_ranges.split(";")
+            if value.strip()
+        ]
+
+    else:
+
+        # Discover actual tab names instead of assuming
+        # that "Form Responses 2" exists.
+        metadata = (
+            service.spreadsheets()
+            .get(
+                spreadsheetId=SPREADSHEET_ID,
+                fields="sheets.properties.title"
+            )
+            .execute()
+        )
+
+        available_tabs = [
+            sheet.get("properties", {}).get("title", "")
+            for sheet in metadata.get("sheets", [])
+        ]
+
+        logger.info(
+            "Available spreadsheet tabs: %s",
+            available_tabs
+        )
+
+        response_tab_names = [
+            name
+            for name in available_tabs
+            if "form response" in name.lower()
+        ]
+
+        # Fallback for a custom-named response tab.
+        if not response_tab_names:
+
+            fallback = (
+                SHEET_RANGE.split("!", 1)[0]
+                .strip()
+                .strip("'")
+                .strip('"')
+            )
+
+            response_tab_names = [fallback]
+
+        ranges = [
+            "'" + name.replace("'", "''") + "'!A:Z"
+            for name in response_tab_names
+        ]
+
+    if not ranges:
+
+        logger.warning(
+            "No Google Sheets response tabs were selected."
+        )
+
+        return []
+
+    logger.info(
+        "Reading Google Sheets ranges: %s",
+        ", ".join(ranges)
+    )
+
+    # UNFORMATTED_VALUE returns actual date cells as serial
+    # numbers, avoiding ambiguous formatted dates.
     result = (
         service.spreadsheets()
         .values()
         .batchGet(
             spreadsheetId=SPREADSHEET_ID,
-            ranges=SHEET_RANGES
+            ranges=ranges,
+            valueRenderOption="UNFORMATTED_VALUE"
         )
         .execute()
     )
@@ -168,21 +218,24 @@ def read_responses():
     for index, value_range in enumerate(
         result.get("valueRanges", [])
     ):
+
         rows = value_range.get("values", [])
 
         tab_range = value_range.get(
             "range",
-            SHEET_RANGES[index]
+            ranges[index]
         )
 
         tab_name = (
-            tab_range
-            .split("!", 1)[0]
+            tab_range.split("!", 1)[0]
             .strip("'")
             .strip('"')
+            .replace("''", "'")
         )
 
-        response_tabs.append((tab_name, rows))
+        response_tabs.append(
+            (tab_name, rows)
+        )
 
     return response_tabs
 
@@ -203,9 +256,11 @@ def parse_birthday(value):
 
     # Google Sheets date serial number.
     try:
+
         serial = float(value)
 
         if 20000 <= serial <= 80000:
+
             return (
                 date(1899, 12, 30)
                 + timedelta(days=int(serial))
@@ -214,11 +269,11 @@ def parse_birthday(value):
     except ValueError:
         pass
 
+    # Nigerian date strings are interpreted as DD/MM/YYYY.
     formats = [
         "%d/%m/%Y",
         "%d-%m-%Y",
         "%Y-%m-%d",
-        "%m/%d/%Y",
         "%d/%m/%y",
         "%d-%m-%y",
         "%b %d, %Y",
@@ -226,7 +281,9 @@ def parse_birthday(value):
     ]
 
     for fmt in formats:
+
         try:
+
             return datetime.strptime(
                 value,
                 fmt
@@ -234,6 +291,11 @@ def parse_birthday(value):
 
         except ValueError:
             continue
+
+    logger.warning(
+        "Could not parse birthday date: %r",
+        value
+    )
 
     return None
 
@@ -275,6 +337,7 @@ def valid_account_code(value):
 
 
 def clean(value):
+
     return str(value or "").strip()
 
 
@@ -303,6 +366,7 @@ def find_column(headers, possible_names):
         normalized_name = normalize_header(name)
 
         if normalized_name in normalized_headers:
+
             return normalized_headers.index(
                 normalized_name
             )
@@ -322,19 +386,18 @@ def get_row_data(
 ):
 
     """
-    Current supported structure:
+    Reads columns by their header names.
+
+    Confirmed sheet structure:
 
     A = Timestamp
     B = Full Name
     C = WhatsApp Number
-    D = Message
-    E = Date of Birth
+    D = Date of Birth
+    E = Message
     F = Account ID
 
-    Also supports a separate Birthday Message column
-    when one exists.
-
-    Columns are located using their headers, not fixed positions.
+    Also supports a separate Birthday Message column.
     """
 
     row = list(row or [])
@@ -348,7 +411,10 @@ def get_row_data(
 
     name_col = find_column(
         headers,
-        ["Full Name", "Name"]
+        [
+            "Full Name",
+            "Name"
+        ]
     )
 
     phone_col = find_column(
@@ -377,12 +443,11 @@ def get_row_data(
         ]
     )
 
-    # Prefer the dedicated birthday message field.
-    # Fall back to Message for the current six-column form.
     message_col = find_column(
         headers,
         [
             "Birthday Message",
+            "Your birthday message",
             "Message"
         ]
     )
@@ -491,6 +556,7 @@ def load_sent_log():
             )
 
     except FileNotFoundError:
+
         return {}
 
     except json.JSONDecodeError as exc:
@@ -506,6 +572,7 @@ def save_sent_log(data):
     directory = os.path.dirname(SENT_LOG_FILE)
 
     if directory:
+
         os.makedirs(
             directory,
             exist_ok=True
@@ -553,6 +620,7 @@ def make_sent_key(item, today):
 def send_birthday(item):
 
     if not BOT_API_TOKEN:
+
         raise RuntimeError(
             "BOT_API_TOKEN is missing."
         )
@@ -575,9 +643,11 @@ def send_birthday(item):
     )
 
     try:
+
         result = response.json()
 
     except ValueError:
+
         result = {}
 
     if not response.ok or not result.get("ok"):
@@ -607,8 +677,8 @@ def process_birthdays(dry_run=False):
     )
 
     logger.info(
-        "Reading spreadsheet tabs: %s",
-        ", ".join(SHEET_RANGES)
+        "Reading response tabs from spreadsheet: %s",
+        SPREADSHEET_ID
     )
 
     response_tabs = read_responses()
@@ -628,7 +698,7 @@ def process_birthdays(dry_run=False):
     failed = 0
     birthday_matches = 0
 
-    # Prevent duplicate submissions across both response tabs.
+    # Avoid duplicate rows across response tabs.
     seen_keys_this_scan = set()
 
     for sheet_name, rows in response_tabs:
@@ -678,6 +748,7 @@ def process_birthdays(dry_run=False):
                 item["birthday"],
                 today
             ):
+
                 continue
 
             birthday_matches += 1
@@ -807,8 +878,8 @@ def run_scheduler():
     )
 
     logger.info(
-        "Google Sheet ranges: %s",
-        ", ".join(SHEET_RANGES)
+        "Google Sheets spreadsheet ID: %s",
+        SPREADSHEET_ID
     )
 
     logger.info(
