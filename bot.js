@@ -54,7 +54,7 @@ const FORM_URL =
   "https://docs.google.com/forms/d/e/1FAIpQLSeK4PdeWZpXF8gwoLZNCAkkR7cBO0VWItSf2NkE0J2ZpZpRRA/viewform";
 
 const FORM_ACCOUNT_ENTRY =
-  process.env.GOOGLE_FORM_ACCOUNT_ENTRY || "";
+  process.env.GOOGLE_FORM_ACCOUNT_ENTRY || "entry.2034962462";
 
 const MAX_BODY_SIZE = 32 * 1024;
 const PAIR_LIMIT = Number(process.env.PAIRING_LIMIT_PER_HOUR || 5);
@@ -76,6 +76,7 @@ const pairingReady = new Set();
 const starting = new Map();
 const reconnectTimers = new Map();
 const pairAttempts = new Map();
+const recoveryLocks = new Map();
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -296,6 +297,10 @@ function activatePendingToken(account) {
 }
 
 function makeFormLink(accountCode) {
+  if (!/^BB-[A-F0-9]{8}$/.test(String(accountCode || ""))) {
+    return null;
+  }
+
   if (!/^entry\.\d+$/.test(FORM_ACCOUNT_ENTRY)) {
     return null;
   }
@@ -335,6 +340,14 @@ async function connectAccount(phone, suppliedToken) {
       // The original browser session owns this account.
     } else if (accountOwnsPendingToken(account, suppliedToken)) {
       // Continue an unfinished recovery using its temporary token.
+    } else if (
+      !suppliedToken &&
+      account.pendingTokenHash
+    ) {
+      throw new Error(
+        "A recovery is already in progress for this account. " +
+        "Return to the browser session that started it."
+      );
     } else if (!suppliedToken && !connected.has(account.accountCode)) {
       // Create a temporary recovery token.
       // The original token remains valid until WhatsApp connects.
@@ -503,37 +516,54 @@ async function startAccount(account, requestPairing = false) {
 
 async function resetAccountSession(account) {
   const code = account.accountCode;
-  const sessionDir = path.join(AUTH_DIR, code);
 
-  const timer = reconnectTimers.get(code);
-
-  if (timer) {
-    clearTimeout(timer);
-    reconnectTimers.delete(code);
+  if (recoveryLocks.has(code)) {
+    return recoveryLocks.get(code);
   }
 
-  const oldSocket = sockets.get(code);
+  const task = (async () => {
+    const sessionDir = path.join(AUTH_DIR, code);
 
-  if (oldSocket) {
-    sockets.delete(code);
+    const timer = reconnectTimers.get(code);
 
-    try {
-      oldSocket.end(undefined);
-    } catch {}
+    if (timer) {
+      clearTimeout(timer);
+      reconnectTimers.delete(code);
+    }
+
+    const oldSocket = sockets.get(code);
+
+    if (oldSocket) {
+      sockets.delete(code);
+
+      try {
+        oldSocket.end(undefined);
+      } catch {}
+    }
+
+    connected.delete(code);
+    pairingReady.delete(code);
+    authStates.delete(code);
+
+    fs.rmSync(sessionDir, {
+      recursive: true,
+      force: true
+    });
+
+    console.log(`Reset WhatsApp authentication session for ${code}.`);
+
+    return startAccount(account, true);
+  })();
+
+  recoveryLocks.set(code, task);
+
+  try {
+    return await task;
+  } finally {
+    if (recoveryLocks.get(code) === task) {
+      recoveryLocks.delete(code);
+    }
   }
-
-  connected.delete(code);
-  pairingReady.delete(code);
-  authStates.delete(code);
-
-  fs.rmSync(sessionDir, {
-    recursive: true,
-    force: true
-  });
-
-  console.log(`Reset WhatsApp authentication session for ${code}.`);
-
-  return startAccount(account, true);
 }
 
 async function participantMatches(sock, participant, phone) {
