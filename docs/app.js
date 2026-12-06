@@ -1,11 +1,13 @@
-
 "use strict";
 
 const API_BASE = String(
     window.BIRTHDAY_BOT_API || ""
 ).replace(/\/+$/, "");
 
-const SESSION_KEY = "birthday_bot_session_token";
+// Saved locally so the page can resume on reload, but the server
+// never depends on it: Account ID + WhatsApp number is enough to
+// retrieve the account from any browser.
+const ACCOUNT_KEY = "birthday_bot_account";
 
 const POLL_INTERVAL = 3000;
 const MAX_POLLS = 200;
@@ -104,6 +106,53 @@ function normalizePhone(value) {
     );
 }
 
+function saveAccount(account) {
+    try {
+        localStorage.setItem(
+            ACCOUNT_KEY,
+            JSON.stringify({
+                accountCode: account.accountCode || "",
+                phone: account.phone || ""
+            })
+        );
+    } catch {
+        // Storage may be unavailable; the account is still usable
+        // in this session and can be recovered with the same number.
+    }
+}
+
+function loadAccount() {
+    try {
+        const raw = localStorage.getItem(ACCOUNT_KEY);
+
+        if (!raw) return null;
+
+        const account = JSON.parse(raw);
+
+        if (
+            account &&
+            /^BB-[A-F0-9]{8}$/.test(
+                String(account.accountCode || "")
+            ) &&
+            /^\d{6,15}$/.test(String(account.phone || ""))
+        ) {
+            return account;
+        }
+    } catch {
+        // Fall through.
+    }
+
+    return null;
+}
+
+function clearAccount() {
+    try {
+        localStorage.removeItem(ACCOUNT_KEY);
+    } catch {
+        // Ignore storage errors.
+    }
+}
+
 async function apiRequest(endpoint, payload = {}) {
     if (!API_BASE || API_BASE.includes("REPLACE-WITH")) {
         throw new Error(
@@ -195,14 +244,15 @@ function showSuccess(data) {
     }
 }
 
-async function checkConnectionStatus() {
-    const token = localStorage.getItem(SESSION_KEY);
-
-    if (!token) return null;
-
+// Status is always checked with Account ID + WhatsApp number, so it
+// works from any browser where those two values are known.
+async function checkConnectionStatus(account) {
     return apiRequest(
         "/api/connect-status",
-        { token }
+        {
+            accountCode: account.accountCode,
+            phone: account.phone
+        }
     );
 }
 
@@ -211,6 +261,13 @@ async function pollConnection() {
 
     polling = true;
     const generation = ++pollGeneration;
+
+    const account = loadAccount();
+
+    if (!account) {
+        polling = false;
+        return;
+    }
 
     try {
         for (let attempt = 0; attempt < MAX_POLLS; attempt++) {
@@ -223,12 +280,14 @@ async function pollConnection() {
             let status;
 
             try {
-                status = await checkConnectionStatus();
+                status = await checkConnectionStatus(account);
             } catch (error) {
                 if (
-                    error.message.includes("Invalid connection session")
+                    error.message.includes(
+                        "Account not found"
+                    )
                 ) {
-                    localStorage.removeItem(SESSION_KEY);
+                    clearAccount();
                     throw error;
                 }
 
@@ -285,36 +344,30 @@ async function handleConnectionSubmit(event) {
             elements["phone-number"].value
         );
 
-        const token =
-            localStorage.getItem(SESSION_KEY) || "";
-
         setButtonLoading(
             button,
             true,
             "Preparing WhatsApp connection..."
         );
 
+        // The backend creates the account on first use or returns
+        // the existing one for the same number. It owns the
+        // Account ID; the browser only stores a reminder copy.
         const result = await apiRequest(
             "/api/connect",
-            {
-                phone,
-                token
-            }
+            { phone }
         );
 
-        if (!result.token) {
-            throw new Error(
-                "The server did not return a connection token."
-            );
-        }
-
-        localStorage.setItem(
-            SESSION_KEY,
-            result.token
-        );
+        saveAccount({
+            accountCode: result.accountCode,
+            phone
+        });
 
         if (result.alreadyLinked) {
-            const status = await checkConnectionStatus();
+            const status = await checkConnectionStatus({
+                accountCode: result.accountCode,
+                phone
+            });
 
             if (status && status.connected) {
                 showSuccess(status);
@@ -340,6 +393,16 @@ async function generateNewPairingCode() {
 
     hide(elements["pairing-error"]);
 
+    const account = loadAccount();
+
+    if (!account) {
+        setMessage(
+            elements["pairing-error"],
+            "Your saved account is missing. Please enter your WhatsApp number again."
+        );
+        return;
+    }
+
     try {
         setButtonLoading(
             button,
@@ -347,17 +410,12 @@ async function generateNewPairingCode() {
             "Generating new code..."
         );
 
-        const token = localStorage.getItem(SESSION_KEY);
-
-        if (!token) {
-            throw new Error(
-                "Your saved session is missing. Please start a new registration."
-            );
-        }
-
         const result = await apiRequest(
             "/api/new-pairing-code",
-            { token }
+            {
+                accountCode: account.accountCode,
+                phone: account.phone
+            }
         );
 
         if (result.connected) {
@@ -383,7 +441,7 @@ async function generateNewPairingCode() {
 
 function restartRegistration() {
     const confirmed = window.confirm(
-        "Start a new registration? Your existing Account ID and birthday records will be preserved."
+        "Start a new registration? If you enter the same WhatsApp number later, your existing Account ID and birthday records will be restored."
     );
 
     if (!confirmed) return;
@@ -393,9 +451,10 @@ function restartRegistration() {
     polling = false;
     currentPairingCode = "";
 
-    // Clear only the browser's saved token.
-    // This does not delete the Railway account or session registry.
-    localStorage.removeItem(SESSION_KEY);
+    // Clear only this browser's reminder copy. The server keeps the
+    // account: entering the same number brings it back, even in
+    // another browser.
+    clearAccount();
 
     hide(elements["pairing-section"]);
     hide(elements["success-section"]);
@@ -451,16 +510,25 @@ async function copyPairingCode() {
 }
 
 async function restoreSession() {
-    const token = localStorage.getItem(SESSION_KEY);
+    const account = loadAccount();
 
-    if (!token) return;
+    // No saved account in this browser: show the connection form.
+    // The user can retrieve their existing account at any time by
+    // entering the same WhatsApp number.
+    if (!account) {
+        show(elements["connection-section"]);
+
+        if (elements["phone-number"]) {
+            elements["phone-number"].focus();
+        }
+
+        return;
+    }
 
     hide(elements["connection-error"]);
 
     try {
-        const status = await checkConnectionStatus();
-
-        if (!status) return;
+        const status = await checkConnectionStatus(account);
 
         if (status.connected) {
             showSuccess(status);
@@ -485,24 +553,25 @@ async function restoreSession() {
         pollConnection();
 
     } catch (error) {
-        console.error("Session restoration failed:", error);
+        console.error("Account restoration failed:", error);
 
         if (
-            error.message.includes("Invalid connection session")
+            error.message.includes("Account not found")
         ) {
-            localStorage.removeItem(SESSION_KEY);
+            clearAccount();
 
             show(elements["connection-section"]);
 
             setMessage(
                 elements["connection-error"],
-                "This browser session is no longer valid. Please reconnect."
+                "No account matches the saved details. Enter your WhatsApp number to continue."
             );
 
             return;
         }
 
-        // Keep the token if the server is temporarily unavailable.
+        // Keep the saved account if the server is temporarily
+        // unavailable; the user can still request a fresh code.
         hide(elements["connection-section"]);
         show(elements["pairing-section"]);
 
