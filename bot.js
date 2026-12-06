@@ -401,7 +401,10 @@ async function startAccount(account, requestPairing = false) {
       // WhatsApp to push the "Link a device" notification to the
       // phone when a pairing code is requested. Missing or
       // malformed browser values silently skip that notification.
-      browser: Browsers.macOS("Chrome"),
+      // Ubuntu/Chrome is the identity confirmed to restore the
+      // notification in WhiskeySockets/Baileys issue #2306
+      // (Feb 2026); macOS also works for some setups.
+      browser: Browsers.ubuntu("Chrome"),
       printQRInTerminal: false,
       logger: pino({ level: "silent" }),
       markOnlineOnConnect: false,
