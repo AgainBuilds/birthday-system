@@ -86,6 +86,10 @@ const starting = new Map();
 const reconnectTimers = new Map();
 const pairAttempts = new Map();
 const resetLocks = new Map();
+// Accounts whose unpaired socket was closed by WhatsApp (status 408 or
+// similar) after a pairing code was issued. The displayed code is dead
+// once this happens; the frontend must tell the user to get a new one.
+const pairingExpired = new Set();
 const lastPairRequest = new Map();
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -424,6 +428,7 @@ async function startAccount(account, requestPairing = false) {
 
       if (connection === "open") {
         connected.add(code);
+        pairingExpired.delete(code);
         lastPairRequest.delete(code);
         console.log(`WhatsApp connected: ${code}`);
       }
@@ -463,6 +468,9 @@ async function startAccount(account, requestPairing = false) {
         const wasRegistered = Boolean(state.creds?.registered);
 
         if (!wasRegistered) {
+          // WhatsApp timed the unpaired socket out (often 408). Any
+          // pairing code previously shown for this account is dead.
+          pairingExpired.add(code);
           console.log(
             `${code} connection closed before pairing (status ${status}). Waiting for user to request a pairing code.`
           );
@@ -801,6 +809,10 @@ async function handleApi(req, res, url) {
 
       const result = await connectAccount(phone);
 
+      if (result.pairingCode) {
+        pairingExpired.delete(result.accountCode);
+      }
+
       return sendJson(res, 200, {
         ok: true,
         ...result
@@ -864,6 +876,8 @@ async function handleApi(req, res, url) {
         });
       }
 
+      pairingExpired.delete(account.accountCode);
+
       return sendJson(res, 200, {
         ok: true,
         connected: false,
@@ -898,6 +912,7 @@ async function handleApi(req, res, url) {
         ok: true,
         connected: isConnected,
         accountCode: account.accountCode,
+        pairingExpired: !isConnected && pairingExpired.has(account.accountCode),
         formUrl: isConnected
           ? makeFormLink(account.accountCode)
           : null,
