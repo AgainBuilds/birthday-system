@@ -593,7 +593,44 @@ function requestPairingCodeForAccount(account) {
 
     await waitForPairingReady(sock, code);
 
-    return await requestPairingCodeOnce(account, sock);
+    try {
+      return await requestPairingCodeOnce(account, sock);
+    } catch (error) {
+      // WhatsApp sometimes drops the socket mid-request ("Connection
+      // Closed", 428/515/516). WhiskeySockets/Baileys issue #2512:
+      // retrying on a FRESH socket is the reliable workaround.
+      const message = String(error.message || "");
+      const recoverable =
+        message.includes("Connection Closed") ||
+        message.includes("closed") ||
+        /515|516|428|408/.test(message);
+
+      if (!recoverable) throw error;
+
+      console.log(`${code} pairing request dropped (${message.trim()}). Retrying once on a fresh socket.`);
+
+      const oldSock = sockets.get(code);
+      if (oldSock) {
+        sockets.delete(code);
+        oldSock.__closed = true;
+        try {
+          oldSock.end(undefined);
+        } catch {}
+      }
+
+      await startAccount(account, false);
+
+      const freshSock = sockets.get(code);
+      if (!freshSock) {
+        throw new Error(
+          "WhatsApp is still connecting. Wait a few seconds and try again."
+        );
+      }
+
+      await waitForPairingReady(freshSock, code);
+
+      return await requestPairingCodeOnce(account, freshSock);
+    }
   })();
 
   pairTasks.set(code, task);
