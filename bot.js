@@ -58,6 +58,18 @@ const FORM_URL =
 const FORM_ACCOUNT_ENTRY =
   process.env.GOOGLE_FORM_ACCOUNT_ENTRY || "entry.2034962462";
 
+// Group announcement allowlist. Comma-separated group NAMES and/or
+// group JIDs. While set, announcements go ONLY to these groups
+// (names matched case-insensitively after trimming). Leave the env
+// empty to announce in every group that passes the both-members rule.
+const ANNOUNCEMENT_GROUPS = (
+  process.env.BOT_ANNOUNCEMENT_GROUPS ||
+  "Strictly for project testing🥲"
+)
+  .split(",")
+  .map(x => x.trim().toLowerCase())
+  .filter(Boolean);
+
 const MAX_BODY_SIZE = 32 * 1024;
 const PAIR_LIMIT = Number(process.env.PAIRING_LIMIT_PER_HOUR || 5);
 const PAIR_WINDOW_MS = 60 * 60 * 1000;
@@ -837,6 +849,21 @@ async function announceBirthday(sock, phone) {
   let announcements = 0;
 
   for (const group of Object.values(groups)) {
+    // TEST ALLOWLIST: while BOT_ANNOUNCEMENT_GROUPS is set, only the
+    // listed groups (by exact trimmed name or JID) ever receive an
+    // announcement. This overrides the both-members scan below.
+    if (ANNOUNCEMENT_GROUPS.length > 0) {
+      const groupName = String(group.subject || "")
+        .trim()
+        .toLowerCase();
+
+      const allowed =
+        ANNOUNCEMENT_GROUPS.includes(groupName) ||
+        ANNOUNCEMENT_GROUPS.includes(String(group.id).toLowerCase());
+
+      if (!allowed) continue;
+    }
+
     const participants = group.participants || [];
     let celebrantIsMember = false;
 
