@@ -1,4 +1,3 @@
-
 import os
 import re
 import json
@@ -390,20 +389,22 @@ def get_row_data(
 
     Each row is ONE birthday wish submission:
 
-    - Celebrant details (name, WhatsApp number, DOB)
-      drive the GROUP announcement.
-    - The birthday message + sender's name become a
-      PRIVATE wish, DM'd to the celebrant only.
+    - Full Name = the SENDER (the friend submitting the wish)
+    - WhatsApp Number = the CELEBRANT receiving the wish
+    - Message (required) = the wish text
+    - Birthday Message (optional) = fallback wish text
+    - Date of Birth + Account ID = celebrant details driving
+      the group announcement
 
     Confirmed sheet structure:
 
     A = Timestamp
-    B = Full Name (celebrant)
+    B = Full Name (sender of the wish)
     C = WhatsApp Number (celebrant)
-    D = Date of Birth
-    E = Birthday Message
-    F = Account ID
-    G = Sender's Name (person submitting the wish)
+    D = Birthday Message (optional)
+    E = Date of Birth
+    F = Message (required, the wish)
+    G = Account ID
     """
 
     row = list(row or [])
@@ -415,6 +416,8 @@ def get_row_data(
 
         return clean(row[index])
 
+    # Full Name on the form = the name of the person submitting
+    # the wish (the sender).
     name_col = find_column(
         headers,
         [
@@ -449,15 +452,21 @@ def get_row_data(
         ]
     )
 
+    # The required "Message" column is the wish text. Exact
+    # normalized match ("message") never hits "Birthday Message"
+    # ("birthday message"); the optional Birthday Message column
+    # is only used as a fallback wish text.
     message_col = find_column(
         headers,
         [
+            "Message",
+            "Your message",
             "Birthday Message",
-            "Your birthday message",
-            "Message"
+            "Your birthday message"
         ]
     )
 
+    # Optional dedicated sender-name column, if one is ever added.
     sender_col = find_column(
         headers,
         [
@@ -499,7 +508,10 @@ def get_row_data(
     birthday = parse_birthday(raw_birthday)
 
     birthday_message = cell(message_col)
-    sender_name = cell(sender_col)
+    # Sender = whoever's name the wish was submitted under
+    # (the Full Name on the form), unless a dedicated
+    # sender-name column exists.
+    sender_name = cell(sender_col) or name
 
     raw_account = cell(account_col)
     account_code = raw_account.upper()
