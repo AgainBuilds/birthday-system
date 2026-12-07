@@ -388,16 +388,22 @@ def get_row_data(
     """
     Reads columns by their header names.
 
+    Each row is ONE birthday wish submission:
+
+    - Celebrant details (name, WhatsApp number, DOB)
+      drive the GROUP announcement.
+    - The birthday message + sender's name become a
+      PRIVATE wish, DM'd to the celebrant only.
+
     Confirmed sheet structure:
 
     A = Timestamp
-    B = Full Name
-    C = WhatsApp Number
+    B = Full Name (celebrant)
+    C = WhatsApp Number (celebrant)
     D = Date of Birth
-    E = Message
+    E = Birthday Message
     F = Account ID
-
-    Also supports a separate Birthday Message column.
+    G = Sender's Name (person submitting the wish)
     """
 
     row = list(row or [])
@@ -452,6 +458,16 @@ def get_row_data(
         ]
     )
 
+    sender_col = find_column(
+        headers,
+        [
+            "Sender's Name",
+            "Sender Name",
+            "Name of Sender",
+            "Your Name"
+        ]
+    )
+
     missing = [
         label
         for label, index in (
@@ -483,6 +499,7 @@ def get_row_data(
     birthday = parse_birthday(raw_birthday)
 
     birthday_message = cell(message_col)
+    sender_name = cell(sender_col)
 
     raw_account = cell(account_col)
     account_code = raw_account.upper()
@@ -526,6 +543,7 @@ def get_row_data(
         "phone": phone,
         "birthday": birthday,
         "birthday_message": birthday_message,
+        "sender_name": sender_name,
         "account_code": account_code,
         "source_sheet": sheet_name,
         "source_row": row_number
@@ -598,7 +616,16 @@ def save_sent_log(data):
     )
 
 
-def make_sent_key(item, today):
+def _hash(raw):
+
+    return hashlib.sha256(
+        raw.encode("utf-8")
+    ).hexdigest()
+
+
+# The GROUP ANNOUNCEMENT happens once per celebrant
+# (per account, per day).
+def make_announce_key(item, today):
 
     raw = (
         item["account_code"]
@@ -606,18 +633,37 @@ def make_sent_key(item, today):
         + item["phone"]
         + "|"
         + today.isoformat()
+        + "|announce"
     )
 
-    return hashlib.sha256(
-        raw.encode("utf-8")
-    ).hexdigest()
+    return _hash(raw)
+
+
+# Each PRIVATE wish is tracked individually, so wishes
+# submitted later the same day are still delivered,
+# while already-delivered wishes are never repeated.
+def make_wish_key(item, today):
+
+    raw = (
+        item["account_code"]
+        + "|"
+        + item["phone"]
+        + "|"
+        + today.isoformat()
+        + "|wish|"
+        + item["birthday_message"].strip().lower()
+        + "|"
+        + item["sender_name"].strip().lower()
+    )
+
+    return _hash(raw)
 
 
 # ==================================================
 # SEND BIRTHDAY
 # ==================================================
 
-def send_birthday(item):
+def send_birthday(item, wishes, announce):
 
     if not BOT_API_TOKEN:
 
@@ -629,7 +675,14 @@ def send_birthday(item):
         "account_code": item["account_code"],
         "name": item["name"],
         "phone": item["phone"],
-        "birthday_message": item["birthday_message"]
+        "announce": announce,
+        "wishes": [
+            {
+                "message": wish["message"],
+                "sender_name": wish["sender_name"]
+            }
+            for wish in wishes
+        ]
     }
 
     response = requests.post(
@@ -639,7 +692,7 @@ def send_birthday(item):
             "Authorization": f"Bearer {BOT_API_TOKEN}",
             "Content-Type": "application/json"
         },
-        timeout=90
+        timeout=120
     )
 
     try:
@@ -693,13 +746,16 @@ def process_birthdays(dry_run=False):
 
     sent_log = load_sent_log()
 
-    processed = 0
-    skipped = 0
-    failed = 0
-    birthday_matches = 0
-
     # Avoid duplicate rows across response tabs.
     seen_keys_this_scan = set()
+
+    # Group every matching row by (account, celebrant number):
+    # one group announcement per celebrant, one private wish
+    # per form submission.
+    celebrants = {}
+
+    skipped = 0
+    birthday_matches = 0
 
     for sheet_name, rows in response_tabs:
 
@@ -748,10 +804,51 @@ def process_birthdays(dry_run=False):
                 item["birthday"],
                 today
             ):
-
                 continue
 
             birthday_matches += 1
+
+            group_key = (
+                item["account_code"]
+                + "|"
+                + item["phone"]
+            )
+
+            entry = celebrants.setdefault(
+                group_key,
+                {
+                    "item": item,
+                    "wishes": []
+                }
+            )
+
+            wish = {
+                "message": item["birthday_message"],
+                "sender_name": item["sender_name"]
+            }
+
+            wish_key = make_wish_key(item, today)
+
+            if wish_key in seen_keys_this_scan:
+
+                logger.info(
+                    "Duplicate wish ignored: %s | Account: %s",
+                    item["name"],
+                    item["account_code"]
+                )
+
+                continue
+
+            seen_keys_this_scan.add(wish_key)
+
+            entry["wishes"].append(
+                {
+                    "wish": wish,
+                    "key": wish_key,
+                    "sheet": sheet_name,
+                    "row": row_number
+                }
+            )
 
             logger.info(
                 "BIRTHDAY MATCH | Name: %s | DOB: %s | "
@@ -763,93 +860,130 @@ def process_birthdays(dry_run=False):
                 row_number
             )
 
-            key = make_sent_key(
-                item,
-                today
+    logger.info(
+        "SCAN COLLECTED | Birthday matches: %s | "
+        "Celebrants: %s | Skipped rows: %s",
+        birthday_matches,
+        len(celebrants),
+        skipped
+    )
+
+    processed = 0
+    failed = 0
+
+    for group_key, entry in celebrants.items():
+
+        item = entry["item"]
+
+        announce_key = make_announce_key(item, today)
+        announce_pending = announce_key not in sent_log
+
+        pending_wishes = [
+            wish_entry
+            for wish_entry in entry["wishes"]
+            if wish_entry["key"] not in sent_log
+        ]
+
+        if not announce_pending and not pending_wishes:
+
+            logger.info(
+                "Already processed today: %s | Account: %s",
+                item["name"],
+                item["account_code"]
             )
 
-            if key in seen_keys_this_scan:
+            continue
 
-                logger.info(
-                    "Duplicate entry ignored: %s | Account: %s",
-                    item["name"],
-                    item["account_code"]
-                )
+        if dry_run:
 
-                continue
+            logger.info(
+                "[DRY RUN] Would process %s | Phone: %s | "
+                "Account: %s | Group announcement: %s | "
+                "Private wishes: %s",
+                item["name"],
+                item["phone"],
+                item["account_code"],
+                "yes" if announce_pending else "no",
+                len(pending_wishes)
+            )
 
-            seen_keys_this_scan.add(key)
+            processed += 1
+            continue
 
-            if key in sent_log:
+        try:
 
-                logger.info(
-                    "Already processed today: %s | Account: %s",
-                    item["name"],
-                    item["account_code"]
-                )
+            result = send_birthday(
+                item,
+                [w["wish"] for w in pending_wishes],
+                announce_pending
+            )
 
-                continue
+            now_sent = datetime.now(WAT).isoformat()
 
-            if dry_run:
+            if announce_pending:
 
-                logger.info(
-                    "[DRY RUN] Would send birthday: %s | "
-                    "Phone: %s | Account: %s",
-                    item["name"],
-                    item["phone"],
-                    item["account_code"]
-                )
-
-                processed += 1
-                continue
-
-            try:
-
-                result = send_birthday(item)
-
-                sent_log[key] = {
+                sent_log[announce_key] = {
+                    "type": "group_announcement",
                     "name": item["name"],
                     "phone": item["phone"],
                     "account_code": item["account_code"],
                     "date": today.isoformat(),
-                    "sent_at": now.isoformat(),
-                    "source_sheet": sheet_name,
-                    "source_row": row_number,
+                    "sent_at": now_sent,
+                    "source_sheet": item["source_sheet"],
+                    "source_row": item["source_row"],
                     "announcements": result.get(
                         "announcements",
                         0
                     )
                 }
 
-                save_sent_log(sent_log)
+            for wish_entry in pending_wishes:
 
-                processed += 1
+                sent_log[wish_entry["key"]] = {
+                    "type": "private_wish",
+                    "name": item["name"],
+                    "phone": item["phone"],
+                    "account_code": item["account_code"],
+                    "date": today.isoformat(),
+                    "sent_at": now_sent,
+                    "sender_name": wish_entry["wish"]["sender_name"],
+                    "source_sheet": wish_entry["sheet"],
+                    "source_row": wish_entry["row"]
+                }
 
-                logger.info(
-                    "Birthday sent: %s | Account: %s | Groups: %s",
-                    item["name"],
-                    item["account_code"],
-                    result.get("announcements", 0)
-                )
+            save_sent_log(sent_log)
 
-            except Exception as exc:
+            processed += 1
 
-                failed += 1
+            logger.info(
+                "Birthday sent: %s | Account: %s | "
+                "Groups: %s | Wishes delivered: %s | "
+                "Wishes failed: %s",
+                item["name"],
+                item["account_code"],
+                result.get("announcements", 0),
+                result.get("wishes_sent", 0),
+                result.get("wishes_failed", 0)
+            )
 
-                logger.exception(
-                    "Failed to send birthday for %s "
-                    "(%s row %s): %s",
-                    item["name"],
-                    sheet_name,
-                    row_number,
-                    exc
-                )
+        except Exception as exc:
 
-                time.sleep(RETRY_SECONDS)
+            failed += 1
+
+            logger.exception(
+                "Failed to send birthday for %s "
+                "(%s row %s): %s",
+                item["name"],
+                item["source_sheet"],
+                item["source_row"],
+                exc
+            )
+
+            time.sleep(RETRY_SECONDS)
 
     logger.info(
         "SCAN COMPLETE | Birthday matches: %s | "
-        "Processed: %s | Skipped rows: %s | Failed: %s",
+        "Celebrants processed: %s | Skipped rows: %s | Failed: %s",
         birthday_matches,
         processed,
         skipped,
