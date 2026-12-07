@@ -1,4 +1,3 @@
-
 "use strict";
 
 const http = require("http");
@@ -792,65 +791,72 @@ async function participantMatches(sock, participant, phone) {
   return false;
 }
 
-async function sendBirthday(accountCode, data) {
-  const sock = sockets.get(accountCode);
+// ==================================================
+// PRIVATE BIRTHDAY WISHES
+// ==================================================
+// One DM per form submission, sent ONLY to the celebrant's
+// WhatsApp DM. Private wishes are NEVER sent to groups.
 
-  if (!sock || !connected.has(accountCode)) {
-    throw new Error(
-      `WhatsApp account ${accountCode} is not connected.`
-    );
-  }
-
-  const phone = normalizePhone(data.phone);
-
-  const name = String(data.name || "")
+async function sendWishDM(sock, phone, wish) {
+  const sender = String(wish.sender_name || wish.sender || "")
     .trim()
     .slice(0, 100);
 
-  const requestedMessage = String(
-    data.birthday_message || data.message || ""
-  )
+  const message = String(wish.message || "")
     .trim()
     .slice(0, 700);
 
-  if (!name) {
-    throw new Error("Celebrant name is missing.");
+  let text;
+
+  if (message && sender) {
+    text = `${message} - from ${sender}`;
+  } else if (message) {
+    text = message;
+  } else if (sender) {
+    text = `Happy birthday! - from ${sender}`;
+  } else {
+    text = "Happy birthday!";
   }
 
-  const greeting = requestedMessage
-    ? `🎂 Happy Birthday, ${name}! 🎉\n\n${requestedMessage}`
-    : `🎂 Happy Birthday, ${name}! Wishing you a wonderful day and an amazing year ahead! 🎉`;
+  await sock.sendMessage(`${phone}@s.whatsapp.net`, {
+    text
+  });
+}
 
-  await sock.sendMessage(
-    `${phone}@s.whatsapp.net`,
-    { text: greeting }
-  );
+// ==================================================
+// GROUP BIRTHDAY ANNOUNCEMENT
+// ==================================================
+// The connected account acts as the SEARCHER: it only scans the
+// groups IT participates in (groupFetchAllParticipating), and it
+// announces ONLY in groups where the CELEBRANT is also a member.
+// The celebrant is genuinely tagged via WhatsApp mention metadata.
 
+async function announceBirthday(sock, phone) {
   const groups = await sock.groupFetchAllParticipating();
+
   let announcements = 0;
 
   for (const group of Object.values(groups)) {
     const participants = group.participants || [];
-    let isMember = false;
+    let celebrantIsMember = false;
 
     for (const participant of participants) {
       if (await participantMatches(sock, participant, phone)) {
-        isMember = true;
+        celebrantIsMember = true;
         break;
       }
     }
 
-    if (!isMember) continue;
+    // No announcement to groups the celebrant is not in.
+    if (!celebrantIsMember) continue;
 
     await sleep(1500);
 
     try {
-      const text = requestedMessage
-        ? `🎉 Today is ${name}'s birthday! 🎂\n\n${requestedMessage}\n\nPlease join us in celebrating!`
-        : `🎉 Today is ${name}'s birthday! 🎂 Please join us in wishing ${name} a happy birthday!`;
-
       await sock.sendMessage(group.id, {
-        text,
+        text:
+          `🎉 Today is @${phone}'s birthday! 🎂\n\n` +
+          `Wish him a happy birthday, and don't forget to buy him a car🥹❤️`,
         mentions: [`${phone}@s.whatsapp.net`]
       });
 
@@ -863,9 +869,60 @@ async function sendBirthday(accountCode, data) {
     }
   }
 
+  return announcements;
+}
+
+async function sendBirthday(accountCode, data) {
+  const sock = sockets.get(accountCode);
+
+  if (!sock || !connected.has(accountCode)) {
+    throw new Error(
+      `WhatsApp account ${accountCode} is not connected.`
+    );
+  }
+
+  const phone = normalizePhone(data.phone);
+
+  const wishes = Array.isArray(data.wishes)
+    ? data.wishes
+    // Backward compatibility: a single legacy message payload.
+    : (data.birthday_message || data.message
+        ? [{ message: String(data.birthday_message || data.message) }]
+        : []);
+
+  // PRIVATE WISHES: one DM per submitted wish, celebrant only.
+  let wishesSent = 0;
+  let wishesFailed = 0;
+
+  for (const wish of wishes) {
+    await sleep(1500);
+
+    try {
+      await sendWishDM(sock, phone, wish);
+      wishesSent++;
+    } catch (error) {
+      wishesFailed++;
+      console.error(
+        `Private wish failed for ${phone}:`,
+        error.message
+      );
+    }
+  }
+
+  // GROUP ANNOUNCEMENT: at most once per celebrant per call,
+  // only in groups containing BOTH the connected account and
+  // the celebrant.
+  let announcements = 0;
+
+  if (data.announce !== false) {
+    announcements = await announceBirthday(sock, phone);
+  }
+
   return {
     ok: true,
-    announcements
+    announcements,
+    wishes_sent: wishesSent,
+    wishes_failed: wishesFailed
   };
 }
 
